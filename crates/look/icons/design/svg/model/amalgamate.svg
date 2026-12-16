@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Amalgamate</title>
+  <path d="M5.5 32A26.5 26.5 0 1 0 58.5 32A26.5 26.5 0 1 0 5.5 32Z" fill="#e2e8ef"/>
+  <path d="M5.5 32A26.5 26.5 0 1 0 58.5 32A26.5 26.5 0 1 0 5.5 32Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 5.5L54.95 45.25L9.05 45.25Z" fill="#328bd3"/>
+  <path d="M32 5.5L54.95 45.25L9.05 45.25Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M23.8 32A8.2 8.2 0 1 0 40.2 32A8.2 8.2 0 1 0 23.8 32Z" fill="#ffffff"/>
+  <path d="M23.8 32A8.2 8.2 0 1 0 40.2 32A8.2 8.2 0 1 0 23.8 32Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
