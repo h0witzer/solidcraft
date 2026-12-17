@@ -18,9 +18,12 @@
 //! A cut whose walls cross a joint is read the same way in the sheet as a whole ([`Folded`]):
 //! each point in whichever piece of the flat holds its fiber (a panel, a tab, or a bend's zone,
 //! unwrapped round its axis), its outline drawn in the flat, one curve across tangent lines and
-//! seams. Refused: walls that don't run through the thickness from face to face (a rounded or
-//! chamfered face edge, a drill point, a recess, a cut that stops inside a bend), walls that reach
-//! the sheet's outline, and walls whose shapes in the flat overlap.
+//! seams. Walls that meet make one hole: a countersink cut over its hole, or a chamfer on a
+//! hole's face edge, reaches one face and the hole the other, and the shadow is the hole's as a
+//! whole. Refused: walls that don't run through the thickness from face to face, alone or with the
+//! walls they meet (a drill point, a recess, a cut that stops inside a bend), a round (a torus,
+//! not read yet), walls that reach the sheet's outline, and walls whose shapes in the flat
+//! overlap.
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
@@ -785,11 +788,21 @@ pub(crate) fn shadow(
     let surfaces = rec.faces.iter().enumerate().map(|(f, face)| if mine.contains(&f) { wall(f, face) } else { None }).collect();
     let r = Reader { q, slab, surfaces, tol, sag, step: (now.size() * 0.01).min(1.0).max(sag * 10.0), name };
     let unread = || format!("a wall of the cut on {name} can't be read");
-    // The walls' edges, each once, and what each is.
+    // The walls' edges, each once, and what each is; and what each wall reaches.
+    struct Reach {
+        wall: usize,
+        near: bool,
+        far: bool,
+        edge: bool,
+        depths: Vec<f64>,
+        /// A point of its edges.
+        at: Option<Vec3>,
+    }
     let mut edges: Vec<Edge> = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut reach: Vec<Reach> = Vec::with_capacity(walls.len());
     for &f in walls {
-        let (mut near, mut far, mut edge, mut depths) = (false, false, false, Vec::new());
+        let (mut near, mut far, mut edge, mut depths, mut at) = (false, false, false, Vec::new(), None);
         for l in &nth(&rec.faces, f, "face")?.loops {
             let Bounds::Edges { edges: used } = l else { continue };
             for oe in used {
@@ -798,6 +811,7 @@ pub(crate) fn shadow(
                 let points = q.edge_points(e, sag).ok_or_else(unread)?;
                 let ws: Vec<f64> = points.iter().map(|(_, p)| slab.depth(*p).map(|d| d.w)).collect::<Option<_>>().ok_or_else(unread)?;
                 depths.extend(ws.iter().copied());
+                at = at.or(points.first().map(|(_, p)| *p));
                 let kind = if mine.contains(&other) {
                     Kind::Between(f.min(other), f.max(other))
                 } else if ws.iter().all(|w| w.abs() <= tol * 10.0) {
@@ -817,18 +831,34 @@ pub(crate) fn shadow(
                 }
             }
         }
-        if !(near && far) {
-            let level = depths.first().is_none_or(|d0| depths.iter().all(|w| (w - d0).abs() <= tol * 10.0));
-            return Err(if level {
+        reach.push(Reach { wall: f, near, far, edge, depths, at });
+    }
+    // Walls that meet run through the sheet together: a countersink cut over its hole reaches one
+    // face, the hole the other, and the hole they make runs face to face. Each run of walls that
+    // meet must reach both faces; its shadow is that of the hole they make. A wall whose edges all
+    // lie at one depth stops there, whatever it meets: a recess where it lies along the sheet (a
+    // floor) or dips in from a face and back out of it (a scoop into a bend), and a wall not square
+    // that doesn't run through where it closes inside the sheet (a drill's point).
+    let runs = components(q, walls).map_err(|e| e.to_string())?;
+    let through = |f: usize| {
+        let run: Vec<&Reach> =
+            runs.iter().find(|run| run.contains(&f)).map(|run| reach.iter().filter(|w| run.contains(&w.wall)).collect()).unwrap_or_default();
+        run.iter().any(|w| w.near) && run.iter().any(|w| w.far)
+    };
+    for Reach { wall, near, far, edge, depths, at } in &reach {
+        let level = depths.first().is_none_or(|d0| depths.iter().all(|w| (w - d0).abs() <= tol * 10.0));
+        if level || !through(*wall) {
+            let along = || at.and_then(|p| r.lean(*wall, p)).is_some_and(|h| (h + EDGE_ON).abs() > 1.0 - 1e-3);
+            return Err(if level && (*near || *far || along()) {
                 format!("leaves a recess in {name}: not supported yet at a slant, on a roll or in a bend")
             } else {
                 format!(
-                    "{} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)",
+                    "{} and don't run through it on {name}: not supported yet (a drill point, a cut that stops inside the sheet)",
                     crate::sheet_surface_cuts::NOT_SQUARE
                 )
             });
         }
-        if edge {
+        if *edge {
             return Err(format!("reaches the edge of {name}: not supported yet at a slant, on a roll or across a bend"));
         }
     }

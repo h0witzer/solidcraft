@@ -750,6 +750,11 @@ of the flat pattern and a `CIRCLE` in the DXF, a countersink keeps its conical b
 through Unfold / Refold, and a counterbore or a blind flat-bottomed hole is a round pocket. A hole
 slanted to its panel, a countersink across a bend and a drill point are refused.
 
+A countersink is drilled after the laser, so only a countersunk Hole, or a pattern copy of one,
+makes one. A cone cut any other way, by a body or by a chamfer on a hole's edge, is cut square
+through the sheet as wide as it is at the surface, the way the laser would cut it, and the flat
+pattern has that wider circle.
+
 Parallel, untapered extrude cuts also preserve shallow pockets through Unfold / Refold.
 The pocket floor and side walls remain solid geometry; overlapping cuts from opposite sides
 become a through hole wherever they remove the whole thickness. Flat-pattern JSON lists

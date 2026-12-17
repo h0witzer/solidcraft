@@ -358,7 +358,8 @@ fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
         assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "{cmd}: the sheet changed");
         e
     };
-    let e = refused("solid.hole", json!({"position": [50, 30, T], "type": "drilled", "diameter": 4, "depth": 1, "tip_angle": "118 deg"}));
+    // Its 118° point is 1.2 long, so 0.5 deep it stops 0.3 short of the far face.
+    let e = refused("solid.hole", json!({"position": [50, 30, T], "type": "drilled", "diameter": 4, "depth": 0.5, "tip_angle": "118 deg"}));
     assert!(e.contains("not square to the sheet"), "{e}");
     let e = refused("solid.chamfer", json!({"edges": [[50, 60, T]], "distance": 0.5}));
     assert!(e.contains("chamfers an edge of the sheet's outline across the thickness"), "{e}");
@@ -1600,23 +1601,19 @@ fn a_stud_length_beside_a_parameter_is_saved_as_the_command_read_it() {
     assert!(matches!(saved.as_slice(), [Some(l)] if (l - 20.32).abs() < 1e-9), "{saved:?}");
 }
 
-/// #30852: `stud-length-beside-parameter-0.62.0.sc`, saved by 0.62.0: a 100 x 60 x 2 plate made a
-/// sheet, then an inch design with `w` at 0.02 in and an M4 stud of length `1 - w` at (30, 30).
-/// 0.62.0 read the bare 1 in millimetres and kept the stud 0.492 mm long. A window shows that at
-/// once; the rebuild reads 0.98 in (24.892 mm) and says the hardware came out differently. The
-/// plate is the same shape, so it is shown as rebuilt. The same file with its results numbered
-/// as this build numbers them (a build after 0.62.0 and before this reading) is rebuilt too.
-#[test]
-fn a_stud_saved_by_0_62_with_a_length_beside_a_parameter_says_it_came_out_differently() {
+/// The saved design `name` among the engine's test fixtures.
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)
+}
+
+/// A copy of the saved design `path`, in `dir`, with each feature's result tag at this build's
+/// numbers: the file as a build after the one that saved it, and before a change that came out
+/// differently, would have saved it. Only a salt on the features' fingerprints rebuilds it.
+fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
     use std::io::{Read as _, Write as _};
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stud-length-beside-parameter-0.62.0.sc");
-    let lengths =
-        |s: &Session| -> Vec<Option<f64>> { s.model.state().surface_sheets.iter().flat_map(|sk| sk.hardware.iter().map(|h| h.length)).collect() };
-    // The same file with each feature's result tag at this build's numbers.
-    let dir = tempfile::tempdir().unwrap();
-    let retagged = dir.path().join("retagged.sc");
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-    let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
+    let to = dir.join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&to).unwrap());
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).unwrap();
         let name = entry.name().unwrap().to_string();
@@ -1636,6 +1633,22 @@ fn a_stud_saved_by_0_62_with_a_length_beside_a_parameter_says_it_came_out_differ
         out.write_all(&data).unwrap();
     }
     out.finish().unwrap();
+    to
+}
+
+/// #30852: `stud-length-beside-parameter-0.62.0.sc`, saved by 0.62.0: a 100 x 60 x 2 plate made a
+/// sheet, then an inch design with `w` at 0.02 in and an M4 stud of length `1 - w` at (30, 30).
+/// 0.62.0 read the bare 1 in millimetres and kept the stud 0.492 mm long. A window shows that at
+/// once; the rebuild reads 0.98 in (24.892 mm) and says the hardware came out differently. The
+/// plate is the same shape, so it is shown as rebuilt. The same file with its results numbered
+/// as this build numbers them (a build after 0.62.0 and before this reading) is rebuilt too.
+#[test]
+fn a_stud_saved_by_0_62_with_a_length_beside_a_parameter_says_it_came_out_differently() {
+    let path = fixture("stud-length-beside-parameter-0.62.0.sc");
+    let lengths =
+        |s: &Session| -> Vec<Option<f64>> { s.model.state().surface_sheets.iter().flat_map(|sk| sk.hardware.iter().map(|h| h.length)).collect() };
+    let dir = tempfile::tempdir().unwrap();
+    let retagged = retagged(&path, dir.path());
     for file in [path, retagged] {
         // Checked as 0.62.0's run checked it (each feature), so its model is taken at once.
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -2214,6 +2227,109 @@ fn overlapping_countersinks_from_opposite_faces_open_the_flat_where_they_break_t
     run(&mut s, "sheet.unfold", json!({}));
     run(&mut s, "sheet.refold", json!({}));
     assert!((exact_volume(&s) - v).abs() < 1e-6 * v, "after refold: {} vs {v}", exact_volume(&s));
+}
+
+/// A cone cut through the sheet by a body is no countersink: a countersink is drilled after the
+/// sheet is cut, and only a Hole made for it makes one. The cone narrows 45° from r 4 on the
+/// sheet's surface to r 2 on its far face; the sheet is cut as a shop cuts it, its shadow square
+/// through: the flat loses the disc r 4, and the plate 16π · 2 mm³, with no countersink kept.
+#[test]
+fn a_cone_cut_through_the_sheet_by_a_body_is_its_shadow_not_a_countersink() {
+    let mut s = plate();
+    let v0 = exact_volume(&s);
+    run(&mut s, "solid.cone", json!({"base": [50, 30, 2.5], "axis": [0, 0, -1], "radius": 4.5, "top_radius": 1.5, "height": 3, "operation": "cut"}));
+    let want = v0 - PI * 4.0 * 4.0 * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    assert!(s.model.state().surface_sheets[0].countersinks.is_empty(), "no countersink is kept");
+    let circles = flat_circles(&mut s);
+    assert!(circles.len() == 1 && (circles[0].0 - 4.0).abs() < 1e-6, "flat circles: {circles:?}");
+}
+
+/// A drill whose point breaks through the sheet is cut as the sheet is cut, square through as wide
+/// as the drill: Ø4 1 deep with a 118° point 1.2 long reaches 0.2 past the far face of the 2 mm
+/// sheet. The plate loses 4π · 2 mm³ and the flat gets one circle of r 2.
+#[test]
+fn a_drill_point_that_breaks_through_the_sheet_is_cut_square_through() {
+    let mut s = plate();
+    let v0 = exact_volume(&s);
+    run(&mut s, "solid.hole", json!({"position": [50, 30, T], "type": "drilled", "diameter": 4, "depth": 1, "tip_angle": "118 deg"}));
+    let want = v0 - PI * 2.0 * 2.0 * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    assert!(s.model.state().surface_sheets[0].countersinks.is_empty(), "no countersink is kept");
+    let circles = flat_circles(&mut s);
+    assert!(circles.len() == 1 && (circles[0].0 - 2.0).abs() < 1e-6, "flat circles: {circles:?}");
+}
+
+/// A cone no Hole drilled as its countersink, over a hole through the sheet, is shadowed through
+/// with the hole: the cone reaches the sheet's surface and the hole its far face, and the hole
+/// they make runs face to face, as wide as the cone is on the surface. A 90° cone cut by a body
+/// from r 3.5 on the surface down into a hole r 2 leaves the disc r 3.5 through; a chamfer 0.5 on
+/// the hole's edge leaves the disc r 2.5. Neither is kept as a countersink.
+#[test]
+fn a_cone_over_a_hole_that_no_hole_drilled_is_shadowed_with_the_hole() {
+    let cases: [(&str, Value, f64); 2] = [
+        ("solid.cone", json!({"base": [50, 30, 2.5], "axis": [0, 0, -1], "radius": 4, "top_radius": 1.6, "height": 2.4, "operation": "cut"}), 3.5),
+        ("solid.chamfer", json!({"edges": [[52, 30, T]], "distance": 0.5}), 2.5),
+    ];
+    for (cmd, p, r) in cases {
+        let mut s = plate();
+        let v0 = exact_volume(&s);
+        run(&mut s, "solid.hole", json!({"position": [50, 30, T], "diameter": 4}));
+        run(&mut s, cmd, p);
+        let want = v0 - PI * r * r * T;
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{cmd}: {} vs {want}", exact_volume(&s));
+        assert!(s.model.state().surface_sheets[0].countersinks.is_empty(), "{cmd}: no countersink is kept");
+        let circles = flat_circles(&mut s);
+        assert!(circles.len() == 1 && (circles[0].0 - r).abs() < 1e-6, "{cmd}: flat circles: {circles:?}");
+    }
+}
+
+/// The copies a pattern makes of a countersunk Hole are the Hole's countersinks too: their faces
+/// carry its `csink` role, copied. Three 90° countersinks r 3.5 over holes r 2, 20 apart, each
+/// take the countersunk hole's volume and are kept, each with its hole's circle in the flat.
+#[test]
+fn a_pattern_of_a_countersunk_hole_keeps_every_countersink() {
+    let mut s = plate();
+    let v0 = exact_volume(&s);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 30, T], "type": "countersink", "diameter": 4, "cs_diameter": 7, "cs_angle": "90 deg", "name": "Seat"}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Seat"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    let want = v0 - 3.0 * countersink_volume(2.0, 3.5, 90.0, T);
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    assert_eq!(s.model.state().surface_sheets[0].countersinks.len(), 3, "each copy is kept");
+    let circles = flat_circles(&mut s);
+    assert!(circles.len() == 3 && circles.iter().all(|c| (c.0 - 2.0).abs() < 1e-6), "flat circles: {circles:?}");
+}
+
+/// `sheet-chamfered-hole-0.66.0.sc`, saved by 0.66.0: the plate made a sheet, a hole r 2 through
+/// it at (50, 30), and a chamfer 0.5 on the hole's edge, which 0.66.0 kept as a countersink:
+/// 11973.166 mm³. A chamfer is no Hole's countersink, so this build shadows it through with the
+/// hole, the disc r 2.5: 12000 − 6.25π · 2 = 11960.730 mm³. A window shows the saved model at
+/// once and rebuilds it beside the window; the same file with its results numbered as this build
+/// numbers them is rebuilt only by the sheet kinds' `"sheet-countersinks-from-holes"` salt. Either
+/// way the body came out differently, so the saved one is kept and said; Undo shows the shadow.
+#[test]
+fn a_chamfered_hole_saved_by_0_66_0_as_a_countersink_says_it_came_out_differently() {
+    let path = fixture("sheet-chamfered-hole-0.66.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let retagged = retagged(&path, dir.path());
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    let saved = 11973.166;
+    let shadowed = 100.0 * 60.0 * T - PI * 2.5 * 2.5 * T;
+    for file in [path, retagged] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{file:?}: {said:?}");
+        assert!((volume(&mut s) - saved).abs() < 0.01, "{file:?} kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - shadowed).abs() < 0.01, "{file:?} rebuilt, the chamfer shadowed with the hole: {}", volume(&mut s));
+        assert!(s.model.state().surface_sheets[0].countersinks.is_empty(), "{file:?}: no countersink is kept");
+    }
 }
 
 /// Cuts through a flat flange of a sheet with mitered tear corners (ruled B-spline bend-end faces)

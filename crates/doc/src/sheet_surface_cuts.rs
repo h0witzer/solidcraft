@@ -11,13 +11,18 @@
 //! - where it stops inside the thickness on a floor parallel to the panel, the panel keeps a
 //!   recess, from its own face or the face one thickness into the material, to the floor's depth;
 //!   a later cut through a recess takes it with the material;
-//! - where a conical countersink opens from a flat panel's face square to the panel, the panel
-//!   keeps the countersink and its through-hole (or blind floor) as its flat cut-out, and folds,
-//!   unfolds and refolds with it.
+//! - where a countersunk Hole's countersink (its `csink` or `far_csink` faces, or a copy of
+//!   them) opens from a flat panel's face square to the panel, the panel keeps the countersink
+//!   and its through-hole (or blind floor) as its flat cut-out, and folds, unfolds and refolds
+//!   with it. A countersink is drilled after the sheet is cut, so only a feature made for it
+//!   makes one: any other cone a cut leaves (a cone cut by a body, a chamfer on a hole's edge) is
+//!   shadowed through with the walls it meets, as the sheet is cut, or refused where they don't
+//!   run face to face (a drill point).
 //!
 //! The panels' faces are read before and after the feature, exactly, from the bodies' B-rep
-//! records. A cut through a roll, or with walls not square to a flat panel (a hole at a slant),
-//! goes through the panel as its shadow: everything whose fiber through the thickness meets
+//! records. A cut through a roll, or with walls not square to a flat panel (a hole at a slant, a
+//! chamfer on a hole's face edge, a cone no Hole drilled), goes through the panel as its
+//! shadow: everything whose fiber through the thickness meets
 //! what the cut took, as a shop cuts it in the flat ([`crate::sheet_surface_shadow`]). Whether
 //! walls are square is read from their surfaces too, not only from what the panel's faces show
 //! of them: a bore lying in a panel (a cylinder along it) runs face to face, but its faces show it
@@ -36,8 +41,9 @@
 //! whole flat at once, up to the sheet's outline where it reaches it. Every face the cut made
 //! must be read; checking each step, the sheet built again must also weigh what the cut body
 //! does, or, where a shadow was cut, no more (a tab weighs flat). Refused: walls that don't run
-//! through the sheet from face to face (a rounded or chamfered face edge, a drill point, a cut
-//! that stops inside a bend, a bore lying in the sheet that reaches one face or none), a recess or
+//! through the sheet from face to face, alone or with the walls they meet (a drill point, a cut
+//! that stops inside a bend, a bore lying in the sheet that reaches one face or none), a round on
+//! a hole's face edge (its torus is not read yet), a recess or
 //! countersink in a roll or bend, a bore lying in a panel that reaches its edge or ends other than
 //! square to its axis, and, folded, a cut through the sheet's outline at a slant, on a roll or
 //! across a bend (not supported yet).
@@ -53,6 +59,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::topology::TopoLoop;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{
@@ -132,7 +139,8 @@ impl Countersink {
 /// What a body has of a flat panel, each in the panel's chart: the material of the panel's own
 /// face (`near`) and of its face one thickness into the material (`far`), the floors between with
 /// their depths from the face they are seen from, and any conical countersinks opening from either
-/// face with the face indices of each cone.
+/// face with the face indices of each cone. `unseated` says a cone the cut made was left out as
+/// no Hole's seat (see [`seated`]).
 #[derive(Default)]
 struct OnPanel {
     near: Vec<Region2>,
@@ -140,6 +148,7 @@ struct OnPanel {
     near_floors: Vec<(f64, Region2)>,
     far_floors: Vec<(f64, Region2)>,
     countersinks: Vec<(Countersink, Vec<usize>)>,
+    unseated: bool,
 }
 
 /// Whether a panel's faces show in `after` what they showed in `before`, to `tol`: the same
@@ -390,6 +399,79 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
             .push((Countersink { panel: 0, center: g.center, far: g.far, outer_radius, half_angle: g.half_angle, depth, head_clearance }, g.faces));
     }
     Ok(out)
+}
+
+/// Keeps of the countersinks `on` read from a panel after a cut those that are seats: each cone
+/// whose faces the cut didn't make (not in `made`), or whose faces a Hole made its countersink
+/// (see [`hole_seat`], by the faces' persistent `face_names`), or that is one the panel `had` before
+/// (to `tol`; a cut that clips it). A countersink is drilled after the sheet is cut, so only a
+/// feature made for it makes one; the cut shadows through any other cone, as the sheet is cut.
+fn seated(on: &mut OnPanel, had: &[&Countersink], made: &BTreeSet<usize>, face_names: &dyn Fn() -> Arc<Vec<String>>, tol: f64) {
+    let n = on.countersinks.len();
+    on.countersinks.retain(|(c, faces)| {
+        faces.iter().all(|f| !made.contains(f))
+            || faces.iter().all(|f| face_names().get(*f).is_some_and(|name| hole_seat(name)))
+            || had.iter().any(|h| same_countersinks(std::slice::from_ref(c), vec![*h], tol))
+    });
+    on.unseated = on.countersinks.len() < n;
+}
+
+/// Whether `name`, a face's persistent name, is a face of a Hole's countersink: its `csink` or
+/// `far_csink` tool, as the Hole names it (`F12:csink:side:0`), or a copy of one
+/// (`F12:csink:side:0@F20.1`).
+fn hole_seat(name: &str) -> bool {
+    let Some((feature, role)) = name.strip_prefix('F').and_then(|rest| rest.split_once(':')) else { return false };
+    !feature.is_empty() && feature.bytes().all(|b| b.is_ascii_digit()) && (role.starts_with("csink:") || role.starts_with("far_csink:"))
+}
+
+/// `walls`, the walls a cut made in a flat panel (in `frame`'s chart, `t` thick, its outline
+/// `region`), with the walls of the panel's holes they meet inside the thickness, and those those
+/// meet: the bore of a hole drilled before, which a countersink cut over it meets halfway
+/// through. The hole they make runs through the sheet together, and its shadow is read as one
+/// (see [`shadow`]). A face parallel to the panel, or one reaching its outline, is none of them.
+#[allow(clippy::too_many_arguments)]
+fn with_walls_met(now: &Body, q: &Query, frame: &Rigid3, t: f64, region: &Region2, walls: &[usize], tol: f64, sag: f64) -> Vec<usize> {
+    let inv = frame.inverse();
+    let depth = |p: Vec3| inv.point(p).z;
+    let on_outline = |p: Vec3| {
+        let c = inv.point(p);
+        let at = Vec2::new(c.x, c.y);
+        region.outer.segs.iter().map(|s| s.point_at(s.closest_param(at).clamp(0.0, 1.0)).dist(at)).fold(f64::INFINITY, f64::min) <= tol * 100.0
+    };
+    let edges_of = |f: usize| -> Vec<usize> {
+        q.face_loops(f)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|l| match l {
+                TopoLoop::Edges(edges) => Some(edges.iter().map(|oe| oe.0 as usize).collect::<Vec<_>>()),
+                TopoLoop::Vertex(_) => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let points = |e: usize| -> Vec<Vec3> { q.edge_points(e, sag).unwrap_or_default().into_iter().map(|(_, p)| p).collect() };
+    let mut out: Vec<usize> = walls.to_vec();
+    let mut k = 0;
+    while let Some(&f) = out.get(k) {
+        k += 1;
+        for e in edges_of(f) {
+            let pts = points(e);
+            // A rim on either face of the panel bounds the hole; an edge inside the thickness joins it.
+            if pts.is_empty() || pts.iter().all(|p| depth(*p).abs() <= tol * 10.0) || pts.iter().all(|p| (depth(*p) - t).abs() <= tol * 10.0) {
+                continue;
+            }
+            for g in q.edge_faces(e) {
+                if g == f || out.contains(&g) || matches!(lean(now, g, frame, t, tol), Lean::Parallel(_)) {
+                    continue;
+                }
+                if edges_of(g).into_iter().any(|x| points(x).into_iter().any(on_outline)) {
+                    continue;
+                }
+                out.push(g);
+            }
+        }
+    }
+    out
 }
 
 /// How a wall of a cut lies to a flat panel, read exactly from its surface (see [`lean`]).
@@ -1826,6 +1908,8 @@ pub(crate) fn lift(base: &Rigid3, r: &Rigid2) -> Rigid3 {
 /// fibers or don't run through the sheet from face to face. [`absorb`] words it for a fillet or a
 /// chamfer, which leaves such walls only on an edge of the sheet's outline across the thickness.
 pub(crate) const NOT_SQUARE: &str = "leaves walls that are not square to the sheet";
+/// What a refusal adds where a cone the cut made was no Hole's countersink (see [`seated`]).
+pub(crate) const UNSEATED: &str = "a cone is kept only as a countersunk Hole's countersink";
 
 /// Why fillet or chamfer `f` can't be kept on sheet `body`, when what it cut leaves walls not
 /// square to the sheet (#19688): it rounds or chamfers an edge of the sheet's outline across the
@@ -1883,19 +1967,27 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         if sk.altered_by.is_some() {
             continue;
         }
-        match cut(sk, &was.body, &now.body, weigh, drawn) {
-            Ok((cut, built)) => {
-                let drilled_tip = matches!(
-                    &f.kind,
-                    FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }
-                ) && cut.countersinks.iter().filter(|c| c.head_clearance > 0.0).count()
-                    > sk.countersinks.iter().filter(|c| c.head_clearance > 0.0).count();
-                if drilled_tip {
-                    out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
-                } else {
-                    out.push((i, Absorbed::Read(Box::new(cut), built)));
-                }
-            }
+        // The model's names for the body's faces after the cut, worked out only if the cut made a
+        // cone. The feature has yet to name them (see `ModelState::stamp`): they are named here as
+        // it will name them, after what made each face (a Hole's tool, `F12:csink:side:0`).
+        let names = std::cell::OnceCell::new();
+        let named = || {
+            names
+                .get_or_init(|| {
+                    let origin = crate::naming::NamingOrigin {
+                        feature: f.clone(),
+                        before: Arc::new(before.clone()),
+                        depth: crate::naming::depth_after(before),
+                        mats: Vec::new(),
+                    };
+                    let mut named = now.clone();
+                    named.names = crate::naming::NameCell::traced(Some(Arc::new(origin)), now.lineage());
+                    crate::naming::face_names(&named)
+                })
+                .clone()
+        };
+        match cut(sk, &was.body, &now.body, weigh, drawn, &named) {
+            Ok((cut, built)) => out.push((i, Absorbed::Read(Box::new(cut), built))),
             Err(e) => {
                 let why = e.starts_with(NOT_SQUARE).then(|| outline_edge(&sk.body, f)).flatten();
                 out.push((i, Absorbed::Refused(why.unwrap_or_else(|| format!("`{}`: what {} cut {e}", sk.body, f.name)))));
@@ -1909,16 +2001,19 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
 /// flat panels, and its body built again. Every face the cut made must lie in a panel or a piece
 /// of the flat it was read in. Weighed (`weigh`), the body built again must also weigh what `now`
 /// does: a check of the reading itself, which costs more than the rest of it. The extrude `drawn`
-/// that made the cut, if one did, gives its pockets their depths.
+/// that made the cut, if one did, gives its pockets their depths. `face_names` gives the
+/// persistent names of `now`'s faces, which say whether a cone the cut made is a Hole's
+/// countersink.
 pub(crate) fn cut(
     sk: &SurfaceSheet,
     was: &Body,
     now: &Body,
     weigh: bool,
     drawn: Option<&Drawn>,
+    face_names: &dyn Fn() -> Arc<Vec<String>>,
 ) -> std::result::Result<(SurfaceSheet, Body), String> {
     let walls = made(was, now, tolerance(was));
-    let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
+    let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, Some(face_names), tolerance(was))?;
     // Nothing else may have been cut: a bend's material, or anything the panels' faces don't show.
     if walls.iter().any(|f| !read.claimed.contains(f)) {
         return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
@@ -1967,7 +2062,7 @@ fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shad
 /// panel's face, no recess.
 pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body) -> Result<(SurfaceSheet, Body)> {
     let level = (body.size() * 1e-6).max(1e-6) * 10.0;
-    let (mut out, _) = onto_panels(sk, built, body, None, None, level).map_err(DocError::Invalid)?;
+    let (mut out, _) = onto_panels(sk, built, body, None, None, None, level).map_err(DocError::Invalid)?;
     if out.recesses.is_empty() && out.countersinks.is_empty() && out.sheet == sk.sheet {
         return Ok((out, built.clone()));
     }
@@ -2226,14 +2321,18 @@ fn holders(sk: &SurfaceSheet, p: usize) -> Vec<Vec2> {
 /// what went through is the shadow they cast: of a bore lying in a flat panel, its band (see
 /// [`lying`]). Reading a converted body's engravings (no `walls`), a panel's walls must be
 /// square, away from its outline. The
-/// extrude `drawn` that made the cut gives the floors it made their depths. A face of `now` within
-/// `level` of a panel's face is that face (see [`on_panel`]).
+/// extrude `drawn` that made the cut gives the floors it made their depths. Given `face_names`
+/// (the persistent names of `now`'s faces), a cone the cut made is a countersink only where it is a
+/// Hole's (see [`seated`]); any other is shadowed through. A face of `now` within `level` of a
+/// panel's face is that face (see [`on_panel`]).
+#[allow(clippy::too_many_arguments)]
 fn onto_panels(
     sk: &SurfaceSheet,
     was: &Body,
     now: &Body,
     walls: Option<&[usize]>,
     drawn: Option<&Drawn>,
+    face_names: Option<&dyn Fn() -> Arc<Vec<String>>>,
     level: f64,
 ) -> std::result::Result<(SurfaceSheet, Read), String> {
     let strict = walls.is_some();
@@ -2315,6 +2414,14 @@ fn onto_panels(
                 taken.claimed.extend(group);
                 continue;
             }
+            // A countersink a Hole drilled is kept in a flat panel only: across a joint it can't be,
+            // and its shadow would be a hole no one drew.
+            if face_names.is_some_and(|names| {
+                let names = names();
+                group.iter().any(|f| names.get(*f).is_some_and(|name| hole_seat(name)))
+            }) {
+                return Err(format!("{NOT_SQUARE}: a countersink across a bend or a seam is not supported yet"));
+            }
             touched.extend(reach.iter().copied());
             let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
             // Folded, each region goes onto the panels it reaches (below); laid out flat, it is kept
@@ -2334,6 +2441,7 @@ fn onto_panels(
         drop(folded);
         whole = fold.map(|f| (f, pieces));
     }
+    let made_now: BTreeSet<usize> = walls.unwrap_or_default().iter().copied().collect();
     let rest: Option<Vec<usize>> = walls.map(|w| w.iter().copied().filter(|f| !crossing.contains(f)).collect());
     for (p, (panel, frame)) in sk.sheet.panels.iter().zip(&frames).enumerate() {
         let Some(frame) = frame else { continue };
@@ -2387,7 +2495,11 @@ fn onto_panels(
         // except a conical countersink opening square from either face, which the panel keeps.
         let (bands, bored) = lying(now, &qb, frame, t, &here, &panel.name, tol)?;
         let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&region), tol, level, drawn).map_err(|e| e.to_string());
-        let (before, after) = (read(was, &qa)?, read(now, &qb)?);
+        let (before, mut after) = (read(was, &qa)?, read(now, &qb)?);
+        if let Some(face_names) = face_names {
+            let had: Vec<&Countersink> = sk.countersinks.iter().filter(|c| c.panel == p).collect();
+            seated(&mut after, &had, &made_now, face_names, tol * 10.0);
+        }
         // A panel the cut left as it was, none of its walls here and each of its faces showing
         // what it showed before, stays as it is (#32780): whatever its faces show unevenly was
         // there before the cut (the end of a flange beside it standing in its slab, say), and is
@@ -2498,7 +2610,10 @@ fn onto_panels(
             kept
         } else if strict && !others.is_empty() {
             taken.shadowed = true;
-            shadow(now, &qb, &slab, &others, &panel.name, 0.0, tol, sag)?
+            // A cone no Hole drilled is shadowed too; where it can't be, say what keeps one.
+            let walls = with_walls_met(now, &qb, frame, t, &region, &others, tol, sag);
+            shadow(now, &qb, &slab, &walls, &panel.name, 0.0, tol, sag)
+                .map_err(|e| if after.unseated && e.starts_with(NOT_SQUARE) { format!("{e}; {UNSEATED}") } else { e })?
         } else if strict {
             // Its walls here run on past the panel.
             return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
