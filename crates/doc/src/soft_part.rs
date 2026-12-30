@@ -80,7 +80,9 @@ impl Document {
         let material = self.body_material(body);
         let card = self.user_material(&material).and_then(|m| m.physical_card.as_ref()).and_then(|card| {
             card.card().properties.iter().find_map(|p| match &p.data {
-                PropertyData::Elasticity { model: Elasticity::Isotropic { young_modulus_pa, poisson_ratio } } => Some((*young_modulus_pa, *poisson_ratio)),
+                PropertyData::Elasticity { model: Elasticity::Isotropic { young_modulus_pa, poisson_ratio } } => {
+                    Some((*young_modulus_pa, *poisson_ratio))
+                }
                 _ => None,
             })
         });

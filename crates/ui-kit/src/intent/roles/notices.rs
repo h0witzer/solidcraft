@@ -128,6 +128,7 @@ pub fn stack<'a>(
         "placement",
         "status",
         "computing",
+        "soft_part",
     ] {
         if only.is_some_and(|one| one != name) {
             continue;
@@ -158,7 +159,7 @@ pub fn stack<'a>(
             Lifetime::Timed { ms } => remaining(name).map(|left| (left, *ms as f64 / 1000.0)),
             Lifetime::Persistent => None,
         };
-        let lead = if name == "computing" { toast::Lead::Spinner } else { toast::Lead::Dot(*severity == Severity::Error) };
+        let lead = if matches!(name, "computing" | "soft_part") { toast::Lead::Spinner } else { toast::Lead::Dot(*severity == Severity::Error) };
         cards.push(Card {
             node,
             name,
@@ -206,7 +207,7 @@ pub fn stack<'a>(
         let kept = kept.filter(|room| cards.get(i..).is_some_and(|rest| fits(*room, rest)));
         let painted = toast::show(ui, kept.unwrap_or(free), place, card.text.clone(), card.lead, &labels, extras);
         match card.name {
-            "computing" => ui.ctx().request_repaint_after(Duration::from_millis(100)),
+            "computing" | "soft_part" => ui.ctx().request_repaint_after(Duration::from_millis(100)),
             "stand_up" => ui.ctx().request_repaint_after(Duration::from_millis(500)),
             "space_mouse_offer" | "pen_offer" | "wheel_hint" if painted.is_some() => ui.ctx().request_repaint_after(Duration::from_millis(500)),
             _ => {}

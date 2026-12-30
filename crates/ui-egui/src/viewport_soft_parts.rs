@@ -141,6 +141,8 @@ struct Live {
     key: u64,
     /// What the design calls the part.
     label: String,
+    /// It cannot be measured, and that has been said.
+    refused: bool,
     mesh: Arc<Mesh>,
     runner: Runner,
     /// The vertices of the bent mesh along each of its edges, once it is measured.
@@ -196,14 +198,10 @@ pub(crate) fn shape(app: &SolveApp) -> u64 {
     app.viewport.soft_parts.built
 }
 
-/// The placements of soft parts drawn as modeled: those being measured, and why another cannot be.
-pub(crate) fn waiting(app: &SolveApp) -> Vec<(u64, String, Option<String>)> {
-    let part = |(id, l): (&u64, &Live)| match l.runner.told(|t| t.part.clone()) {
-        None => Some((*id, l.label.clone(), None)),
-        Some(Err(cannot)) => Some((*id, l.label.clone(), Some(cannot.to_string()))),
-        Some(Ok(_)) => None,
-    };
-    app.viewport.soft_parts.live.iter().filter_map(part).collect()
+/// A soft part still being measured, drawn as modeled until then: its placement and what the design calls it.
+pub(crate) fn measuring(app: &SolveApp) -> Option<(u64, &str)> {
+    let mut live = app.viewport.soft_parts.live.iter();
+    live.find(|(_, l)| l.runner.told(|t| t.part.is_none())).map(|(id, l)| (*id, l.label.as_str()))
 }
 
 /// This frame's layer: the soft parts bent.
@@ -224,13 +222,21 @@ pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
             l.runner.hold(&places(app, &l.holds));
         }
         let known = &mut s.known;
-        for l in s.live.values() {
-            if let Some(Ok(part)) = l.runner.told(|t| t.part.clone())
-                && !known.iter().any(|(k, _)| *k == l.key)
-            {
-                known.push((l.key, part));
-                let over = known.len().saturating_sub(KEPT);
-                known.drain(..over);
+        for l in s.live.values_mut() {
+            match l.runner.told(|t| t.part.clone()) {
+                Some(Ok(part)) if !known.iter().any(|(k, _)| *k == l.key) => {
+                    known.push((l.key, part));
+                    let over = known.len().saturating_sub(KEPT);
+                    known.drain(..over);
+                }
+                Some(Err(cannot)) if !l.refused => {
+                    l.refused = true;
+                    app.set_localized_status(
+                        solidcraft_ui_text::format("soft.stays_stiff", &[("name", &l.label), ("why", &cannot.to_string())]),
+                        true,
+                    );
+                }
+                _ => {}
             }
         }
         draw(app, &mut s, free);
@@ -245,8 +251,7 @@ pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
 fn shown_at(app: &SolveApp, occurrence: u64) -> Mat {
     let s = &app.session;
     let still = BTreeMap::new();
-    let (doc, dragged, pending) =
-        app.preview.posed().map_or_else(|| (&*s.doc, s.drag_moves(), &s.pending_moves), |posed| (posed, &still, &still));
+    let (doc, dragged, pending) = app.preview.posed().map_or_else(|| (&*s.doc, s.drag_moves(), &s.pending_moves), |posed| (posed, &still, &still));
     let mut m = IDENTITY;
     let mut at = doc.occurrences.iter().find(|o| o.id == occurrence);
     for _ in 0..solidcraft_engine::doc::MAX_PLACEMENT_DEPTH {
@@ -265,12 +270,8 @@ fn places(app: &SolveApp, holds: &[(u64, Mat)]) -> Vec<Place> {
 fn place(m: &Mat) -> Place {
     let r = |row: usize, col: usize| m[col][row];
     // the largest of the four parts first, so nothing is divided by a small one
-    let four = [
-        1.0 + r(0, 0) - r(1, 1) - r(2, 2),
-        1.0 - r(0, 0) + r(1, 1) - r(2, 2),
-        1.0 - r(0, 0) - r(1, 1) + r(2, 2),
-        1.0 + r(0, 0) + r(1, 1) + r(2, 2),
-    ];
+    let four =
+        [1.0 + r(0, 0) - r(1, 1) - r(2, 2), 1.0 - r(0, 0) + r(1, 1) - r(2, 2), 1.0 - r(0, 0) - r(1, 1) + r(2, 2), 1.0 + r(0, 0) + r(1, 1) + r(2, 2)];
     let q = if four[3] >= four[0] && four[3] >= four[1] && four[3] >= four[2] {
         [r(2, 1) - r(1, 2), r(0, 2) - r(2, 0), r(1, 0) - r(0, 1), four[3]]
     } else if four[0] >= four[1] && four[0] >= four[2] {
@@ -322,7 +323,7 @@ fn find(app: &SolveApp, ctx: &egui::Context, s: &mut SoftParts) {
                 let (key, known) = (rest.key, s.known.iter().find(|(k, _)| *k == rest.key).map(|(_, p)| p.clone()));
                 let to = places(app, &holds);
                 let Some(runner) = Runner::start(rest, known, to, ctx.clone()) else { continue };
-                Live { body: name.clone(), own: body.name.clone(), label, holds, key, mesh, runner, lines: None }
+                Live { body: name.clone(), own: body.name.clone(), label, refused: false, holds, key, mesh, runner, lines: None }
             }
         };
         s.live.insert(occurrence, live);

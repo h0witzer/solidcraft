@@ -9058,7 +9058,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Bounds retain the state's body order. When no chained Move transform shifts body boxes,
     // query the cached `BodyTree` BVH (which yields matching indices in strictly ascending order,
     // preserving tie-breaking identically to a linear scan).
-    let tree = (use_tree && chained.is_none() && soft_parts::drawn(app).is_empty() && bounds.len() == st.bodies.len()).then(|| body_tree(app, &bounds));
+    let tree =
+        (use_tree && chained.is_none() && soft_parts::drawn(app).is_empty() && bounds.len() == st.bodies.len()).then(|| body_tree(app, &bounds));
     let face_bodies = match &tree {
         Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some()).into_iter()),
         None => BodyIndices::All(0..st.bodies.len()),
@@ -16791,6 +16792,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
         && app.status.is_none()
         && computing_since.is_none()
         && !welds_rebuilding
+        && soft_parts::measuring(app).is_none()
         && !agent_computing
         && crate::space_mouse_offer::offerable(app).is_none()
         && !crate::pen_offer::offerable(app)
