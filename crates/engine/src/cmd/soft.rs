@@ -1,0 +1,126 @@
+//! Soft parts (`soft.set`, `soft.clear`, `soft.list`): a component that is drawn bent between the
+//! faces its joints hold. The design keeps the part straight and says only that it is soft, how
+//! stiff its material is and which joint places it ([`solidcraft_doc::SoftPart`]).
+
+use serde_json::Value;
+use solidcraft_doc::SoftPart;
+
+use super::CommandSpec;
+use super::component::component;
+use crate::params::bad;
+use crate::schema::soft::{
+    SoftClearParams, SoftClearResult, SoftHold, SoftListParams, SoftListResult, SoftPartInfo, SoftPlacement, SoftSetParams, SoftSetResult,
+};
+use crate::schema::{TypedContract, output_schema_for};
+use crate::{Result, Session};
+
+const SET_CONTRACT: TypedContract<SoftSetParams> = TypedContract::new();
+const CLEAR_CONTRACT: TypedContract<SoftClearParams> = TypedContract::new();
+const LIST_CONTRACT: TypedContract<SoftListParams> = TypedContract::new();
+
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("soft.set", "Make Soft", crate::checked!("soft.set", set))
+        .icon("component")
+        .contract(&SET_CONTRACT)
+        .output(output_schema_for::<SoftSetResult>)
+        .params(
+            "component: id or name; stiffness?: Young's modulus in MPa (default: its material's; 0 goes back to that); placed_by?: the joint that \
+             places it (default: the first made on it) → component, name, stiffness, from_material, placements: [{occurrence, name, holds: [{joint, \
+             name, places, faces}]}]. The part is drawn bent between the faces its joints hold, live while the assembly moves; its body stays as \
+             modeled. Only the joint that places it counts in the assembly: the others pull on the part and hold nothing",
+        ),
+    CommandSpec::new("soft.clear", "Make Stiff", crate::checked!("soft.clear", clear))
+        .icon("component")
+        .contract(&CLEAR_CONTRACT)
+        .output(output_schema_for::<SoftClearResult>)
+        .params("component: id or name → component. The part is stiff again and all its joints hold it"),
+    CommandSpec::new("soft.list", "List Soft Parts", crate::checked!("soft.list", list))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&LIST_CONTRACT)
+        .output(output_schema_for::<SoftListResult>)
+        .params("→ parts: [{component, name, stiffness, from_material, placements: [{occurrence, name, holds: [{joint, name, places, faces}]}]}]"),
+];
+
+fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The component `p` names, never the design itself.
+fn part(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
+    match component(s, p, "component", cmd)? {
+        0 => Err(bad(cmd, "the design itself cannot be soft: move the body into a component of its own")),
+        id => Ok(id),
+    }
+}
+
+/// What the design says of a soft component.
+fn info(s: &Session, id: u64) -> Option<SoftPartInfo> {
+    let doc = &s.doc;
+    let c = doc.components.iter().find(|c| c.id == id)?;
+    let soft = c.soft?;
+    let stuff = s.model.state().bodies.iter().find(|b| b.component == id).and_then(|b| doc.soft_stuff(id, b.definition_name()));
+    let placements = doc.soft_occurrences().into_iter().filter_map(|(occurrence, joints)| {
+        let o = doc.occurrences.iter().find(|o| o.id == occurrence && o.component == id)?;
+        let holds = joints.iter().enumerate().filter_map(|(nth, id)| {
+            let j = doc.assembly.joints.iter().find(|j| j.id == *id)?;
+            let side = if j.a.occurrence == occurrence { &j.a } else { &j.b };
+            Some(SoftHold { joint: j.id, name: j.name.clone(), places: nth == 0, faces: side.snap.own_faces().into_iter().cloned().collect() })
+        });
+        Some(SoftPlacement { occurrence, name: o.name.clone(), holds: holds.collect() })
+    });
+    Some(SoftPartInfo {
+        component: id,
+        name: c.name.clone(),
+        stiffness: stuff.map(|m| m.young / 1e6),
+        from_material: soft.stiffness.is_none(),
+        placements: placements.collect(),
+    })
+}
+
+fn set(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "soft.set";
+    let id = part(s, p, cmd)?;
+    let own = s.model.state().bodies.iter().filter(|b| b.component == id).count();
+    if own != 1 {
+        return Err(bad(cmd, format!("a soft component has one body, this one has {own}: put each soft body into a component of its own")));
+    }
+    let mut soft = s.doc.components.iter().find(|c| c.id == id).and_then(|c| c.soft).unwrap_or_default();
+    match crate::params::num(p, "stiffness") {
+        None => {}
+        Some(0.0) => soft.stiffness = None,
+        Some(mpa) if SoftPart::STIFFNESS.contains(&mpa) => soft.stiffness = Some(mpa),
+        Some(_) => {
+            return Err(bad(cmd, format!("`stiffness` must be {} to {} MPa", SoftPart::STIFFNESS.start(), SoftPart::STIFFNESS.end())));
+        }
+    }
+    if let Some(v) = p.get("placed_by").filter(|v| !v.is_null()) {
+        let called = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+        let on = s.doc.soft_joints(id);
+        let found = on.iter().find(|j| j.id.to_string() == called || j.name == called);
+        soft.placed_by = Some(found.ok_or_else(|| bad(cmd, format!("no joint `{called}` on this component")))?.id);
+    }
+    let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
+    c.soft = Some(soft);
+    let part = info(s, id).ok_or_else(|| bad(cmd, format!("no component `{id}`")))?;
+    if part.stiffness.is_none() {
+        return Err(bad(cmd, "its material has no stiffness: give `stiffness` in MPa, or a material that has one"));
+    }
+    reply(cmd, SoftSetResult { part, param_warnings: Vec::new() })
+}
+
+fn clear(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "soft.clear";
+    let id = part(s, p, cmd)?;
+    let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
+    if c.soft.take().is_none() {
+        return Err(bad(cmd, format!("`{}` is not soft", c.name)));
+    }
+    reply(cmd, SoftClearResult { component: id, param_warnings: Vec::new() })
+}
+
+fn list(s: &mut Session, _p: &Value) -> Result<Value> {
+    let parts = s.doc.components.iter().filter(|c| c.soft.is_some()).filter_map(|c| info(s, c.id)).collect();
+    reply("soft.list", SoftListResult { parts, param_warnings: Vec::new() })
+}

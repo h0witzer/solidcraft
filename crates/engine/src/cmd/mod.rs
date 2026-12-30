@@ -379,6 +379,7 @@ mod generator;
 mod hole_callout;
 pub(crate) mod inspect;
 mod intended_contacts;
+mod soft;
 pub(crate) mod interference;
 pub(crate) mod joints;
 pub mod kept_body;
@@ -1138,6 +1139,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(undercuts::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
+    v.extend(soft::COMMANDS.iter());
     v.extend(clash_review::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());

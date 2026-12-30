@@ -649,7 +649,7 @@ impl JointOrigin {
 impl Snap {
     /// The persistent names of the faces the snap itself is on (a face's, a hole's, an edge's
     /// face, a between-faces pick's two walls), not those that only turn it.
-    fn own_faces(&self) -> Vec<&String> {
+    pub fn own_faces(&self) -> Vec<&String> {
         match self {
             Snap::Point { slot_faces: Some(names), .. } => names.iter().collect(),
             Snap::FaceCenter { face, .. } | Snap::CircleCenter { face, .. } | Snap::Edge { face, .. } => face.iter().collect(),
@@ -6079,6 +6079,23 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
         (Some(none), Some(half)) if half + 1e-9 < none => base + pi,
         _ => base,
     }
+}
+
+/// What joint `j` holds part `occurrence` by: the other part, and where in that part's frame
+/// `occurrence` would sit if this joint alone held it, at the values the design has. None when
+/// `occurrence` is not one of its two parts or an origin can't be found.
+pub fn held_from(doc: &Document, st: &ModelState, j: &Joint, occurrence: u64) -> Option<(u64, Mat)> {
+    let from_a = j.b.occurrence == occurrence;
+    if from_a == (j.a.occurrence == occurrence) {
+        return None;
+    }
+    let fa = j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?);
+    let fb = resolve_origin(doc, st, &j.b).ok()?;
+    let mut q = j.values.clone();
+    q.resize(j.kind.dofs().len(), 0.0);
+    clamp(j, &mut q);
+    let other = if from_a { j.a.occurrence } else { j.b.occurrence };
+    Some((other, through(j, &(fa, fb), &q, from_a, &IDENTITY)?))
 }
 
 /// The values of joint `j` that come nearest to holding both its parts where the design places

@@ -26,10 +26,12 @@ impl Document {
     /// The assembly built at the current history position. A copy when necessary leaves the
     /// original occurrence and assembly records intact for later reactivation.
     /// A joint held from a marker that is rolled back (`Joint::starts_at`) waits for it: it is
-    /// left out, so the parts stand where they did before it (#26617).
+    /// left out, so the parts stand where they did before it (#26617). So is every joint of a soft
+    /// part but the one that places it: the part gives way there, so the joint holds nothing.
     pub fn active_assembly(&self) -> Cow<'_, Document> {
         let inactive = self.inactive_pattern_occurrences();
-        let waiting = self.joints_waiting_for_marker();
+        let mut waiting = self.joints_waiting_for_marker();
+        waiting.extend(self.joints_pulling_soft_parts());
         if inactive.is_empty() && waiting.is_empty() {
             return Cow::Borrowed(self);
         }

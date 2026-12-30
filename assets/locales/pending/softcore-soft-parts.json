@@ -1,0 +1,44 @@
+{
+  "en": {
+    "cmd.soft_set": "Make Soft",
+    "cmd.soft_clear": "Make Stiff",
+    "cmd.soft_list": "List Soft Parts",
+    "soft.measuring": "Working out how {name} bends…",
+    "soft.stays_stiff": "{name} stays as modeled: {why}"
+  },
+  "ar": {
+    "cmd.soft_set": "جعله لينًا",
+    "cmd.soft_clear": "جعله صلبًا",
+    "cmd.soft_list": "سرد الأجزاء اللينة",
+    "soft.measuring": "يُحسب كيف ينثني {name}…",
+    "soft.stays_stiff": "يبقى {name} كما صُمم: {why}"
+  },
+  "he": {
+    "cmd.soft_set": "הפוך לגמיש",
+    "cmd.soft_clear": "הפוך לקשיח",
+    "cmd.soft_list": "רשימת חלקים גמישים",
+    "soft.measuring": "מחשב איך {name} מתכופף…",
+    "soft.stays_stiff": "{name} נשאר כפי שעוצב: {why}"
+  },
+  "ja": {
+    "cmd.soft_set": "軟らかくする",
+    "cmd.soft_clear": "硬くする",
+    "cmd.soft_list": "軟らかい部品の一覧",
+    "soft.measuring": "{name} の曲がり方を計算中…",
+    "soft.stays_stiff": "{name} はモデルのままです: {why}"
+  },
+  "vi": {
+    "cmd.soft_set": "Làm mềm",
+    "cmd.soft_clear": "Làm cứng",
+    "cmd.soft_list": "Liệt kê các chi tiết mềm",
+    "soft.measuring": "Đang tính {name} uốn thế nào…",
+    "soft.stays_stiff": "{name} giữ nguyên như mô hình: {why}"
+  },
+  "zh": {
+    "cmd.soft_set": "设为柔性",
+    "cmd.soft_clear": "设为刚性",
+    "cmd.soft_list": "列出柔性零件",
+    "soft.measuring": "正在计算 {name} 如何弯曲…",
+    "soft.stays_stiff": "{name} 保持建模时的形状：{why}"
+  }
+}

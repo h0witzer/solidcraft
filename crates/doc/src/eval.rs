@@ -8532,6 +8532,7 @@ fn hash_eval_component(c: &crate::Component, h: &mut impl Hasher) {
         name_split: _,
         history_hidden: _,
         physical_override: _,
+        soft: _,
     } = c;
     (id, name, parent).hash(h);
 }

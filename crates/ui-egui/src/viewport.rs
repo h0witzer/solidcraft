@@ -79,6 +79,8 @@ mod drag_layer;
 
 #[path = "viewport_joint_motions.rs"]
 pub(crate) mod joint_motions;
+#[path = "viewport_soft_parts.rs"]
+pub(crate) mod soft_parts;
 
 /// Active middle, right, or extra mouse-button navigation drag state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,6 +734,8 @@ pub struct ViewportState {
     pub(crate) joint_handles: Option<crate::joint_handles::Mode>,
     /// A joint drag drawn by moving its bodies on the GPU (`viewport_joint_motions.rs`).
     pub(crate) joint_motions: Option<joint_motions::DragMotions>,
+    /// The soft parts drawn bent.
+    pub(crate) soft_parts: soft_parts::SoftParts,
     /// A free part being dragged to a new place (#2804).
     pub(crate) occurrence_drag: Option<crate::occurrence_drag::Drag>,
     /// A free part pressed with the right button, turning once the pointer moves.
@@ -1640,6 +1644,8 @@ fn view_keys(
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
     }
     app.cam.up.hash(&mut h);
+    // The soft parts drawn bent are not in the scene.
+    soft_parts::drawn(app).hash(&mut h);
     // What an Isolate hid may be drawn see-through or as edges.
     let hidden = &app.session.visibility.hidden_bodies;
     let isolated = app.session.visibility.before_isolate.as_ref().map(|b| &b.shown_bodies);
@@ -2837,6 +2843,9 @@ fn shown_mesh(
     b: &solidcraft_engine::doc::ModelBody,
     active_bodies: &Option<ActiveBodyNames>,
 ) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
+    if let Some(bent) = soft_parts::mesh(app, &b.name) {
+        return bent;
+    }
     // A body a Thickness analysis colours is drawn from the mesh it measured ([`thickness_of`]):
     // its face fills and outlines follow the same triangles.
     if let Some(map) = thickness_of(app, b) {
@@ -2868,6 +2877,9 @@ fn shown_mesh(
 fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
     if crate::render_workspace::active(app) {
         return b.mesh();
+    }
+    if let Some(bent) = soft_parts::mesh(app, &b.name) {
+        return bent;
     }
     // A body a Thickness analysis colours: the mesh it measured, which the model draws.
     if let Some(map) = thickness_of(app, b) {
@@ -5317,7 +5329,9 @@ fn thin_edges(
 }
 
 fn in_body_scene(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
-    (app.body_drawn(&b.name) || isolate_ghost(app, &b.name).is_some()) && !app.preview.effective_replaced().contains(&b.name)
+    (app.body_drawn(&b.name) || isolate_ghost(app, &b.name).is_some())
+        && !app.preview.effective_replaced().contains(&b.name)
+        && !soft_parts::draws(app, &b.name)
 }
 
 /// The scene of the shown bodies of `st` that `takes` (by their place in it) and nothing else,
@@ -8111,6 +8125,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.session.revision.hash(&mut h);
     app.preview.key.hash(&mut h);
     app.preview.rolled_back.hash(&mut h);
+    soft_parts::shape(app).hash(&mut h);
     (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
     (app.session.sketching_view, crate::sketch_view::active_sketch(app)).hash(&mut h);
     app.tool.as_ref().map(|tool| (tool.cmd, &tool.spline_handles)).hash(&mut h);
@@ -8651,10 +8666,17 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let chained = crate::dialogs_move::chained(app);
     let carry = |b: &solidcraft_engine::doc::ModelBody| chain_of(chained.as_ref(), &b.name);
     let placed = |b: &solidcraft_engine::doc::ModelBody| {
+        // A soft part is picked where it is drawn.
+        if let Some(bent) = soft_parts::mesh(app, &b.name) {
+            return (bent, solidcraft_engine::doc::IDENTITY);
+        }
         let (m, place) = b.mesh_in_place();
         (m, carry(b).map_or(place, |c| solidcraft_engine::doc::mat_mul(&c, &place)))
     };
     let body_box = |i: usize, b: &solidcraft_engine::doc::ModelBody| {
+        if let Some(bent) = soft_parts::mesh(app, &b.name) {
+            return Some(solidcraft_engine::geom::MeshGeom::bounds(&*bent));
+        }
         let (_, bb) = bounds.get(i)?;
         let Some(c) = carry(b) else { return Some(*bb) };
         let mut moved = solidcraft_engine::geom::Aabb3::EMPTY;
@@ -9036,7 +9058,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Bounds retain the state's body order. When no chained Move transform shifts body boxes,
     // query the cached `BodyTree` BVH (which yields matching indices in strictly ascending order,
     // preserving tie-breaking identically to a linear scan).
-    let tree = (use_tree && chained.is_none() && bounds.len() == st.bodies.len()).then(|| body_tree(app, &bounds));
+    let tree = (use_tree && chained.is_none() && soft_parts::drawn(app).is_empty() && bounds.len() == st.bodies.len()).then(|| body_tree(app, &bounds));
     let face_bodies = match &tree {
         Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some()).into_iter()),
         None => BodyIndices::All(0..st.bodies.len()),
@@ -11894,6 +11916,9 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.session.uid.hash(&mut h);
     app.session.revision.hash(&mut h);
     (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
+    if !selected.is_empty() || app.viewport.hover.is_some() || !app.viewport.hover_bodies.is_empty() {
+        soft_parts::shape(app).hash(&mut h);
+    }
     selected.len().hash(&mut h);
     for item in selected {
         hash_sel(item, &mut h);
@@ -12638,7 +12663,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // moves its bodies' triangles on the GPU from where the drag found them: those are built
     // where they stand.
     let dragged = drag_layer::dragged_names(app);
-    let gpu_lit = |b: &solidcraft_engine::doc::ModelBody| !dragged.contains(b.name.as_str());
+    let gpu_lit = |b: &solidcraft_engine::doc::ModelBody| !dragged.contains(b.name.as_str()) && !soft_parts::draws(app, &b.name);
     // Faces lit over the model use the triangles the model shows them with.
     let product = crate::render_workspace::active(app);
     let outlines = image_target_outlines(app);
@@ -14292,6 +14317,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A component dragged as a layer is drawn from the meshes where its drag began.
         drag_layer::follow(app)
     };
+    let layer_free = !layered && !app.preview.draws_layer();
+    soft_parts::follow(app, ui.ctx(), layer_free);
     refresh_layout(app, ui.ctx());
     // Form mode edits its cage in this view, as a sketch is edited here: the Form's transform
     // gizmo takes its drag before the view's camera does, and the view's picks are the cage's.
@@ -14649,7 +14676,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.preview.layer_not_drawn();
             drag_layer::scenes(app)
         } else {
-            app.preview.moving_layer()
+            // The soft parts have the layer while no preview draws in it.
+            app.preview.moving_layer().or_else(|| soft_parts::layer(app))
         };
         if !layered && (key != app.viewport.key || patch_pending(app)) {
             // A camera move changes only how the bodies' edges are simplified: their blocks are

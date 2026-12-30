@@ -2910,6 +2910,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             placement.push(cmd(app, "component.unlock", "Unlock Contents").with(json!({ "component": id })));
         }
         v.push(group("Placement", "move", placement));
+        let soft = doc.components.iter().any(|c| c.id == id && c.soft.is_some());
+        let (command, label) = if soft { ("soft.clear", "Make Stiff") } else { ("soft.set", "Make Soft") };
+        v.push(cmd(app, command, label).with(json!({ "component": id })).on(app.session.model.state().bodies.iter().filter(|b| b.component == id).count() == 1));
     }
     v.push(Item::sep());
     let mut own = vec![cmd(app, "component.create", "New Component").with(json!({ "parent": id }))];

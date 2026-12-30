@@ -1127,6 +1127,8 @@ fn build_to(
             added.name_split = c.name_split.clone();
             added.identification_color = c.identification_color;
             added.physical_override = c.physical_override;
+            // The joint that places it is the original's: the copy's own first joint places it.
+            added.soft = c.soft.map(|soft| solidcraft_doc::SoftPart { placed_by: None, ..soft });
             added.history_hidden = c.history_hidden;
         }
         if let Some(&uniform) = source.identification.assemblies.get(old) {

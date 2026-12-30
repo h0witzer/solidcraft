@@ -272,7 +272,8 @@ impl DragMotions {
             }
             let Some(body) = self.world.bodies.get(i) else { continue };
             let bounds = boxes.get(i).map_or(Aabb3::EMPTY, |(_, bb)| *bb);
-            if !app.body_drawn(&body.name) || bounds.is_empty() {
+            // (a soft part drawn bent is not in the scene: it follows what holds it)
+            if !app.body_drawn(&body.name) || bounds.is_empty() || super::soft_parts::draws(app, &body.name) {
                 continue;
             }
             match carrier {

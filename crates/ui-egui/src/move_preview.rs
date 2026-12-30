@@ -462,6 +462,7 @@ impl MovePreview {
             axes: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            posed: None,
             routes: None,
             evaluated: None,
             report: None,

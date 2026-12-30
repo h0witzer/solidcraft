@@ -6109,6 +6109,29 @@ pub struct Component {
     /// Mass values that replace those worked out from its bodies, for robot exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_override: Option<PhysicalOverride>,
+    /// The part bends: its joints hold it at the faces they name and it is drawn bent between
+    /// them. Its body stays as modeled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft: Option<SoftPart>,
+}
+
+/// A soft part: drawn bent, stretched or squashed between the faces its joints hold. It never
+/// holds the mechanism: one joint places it ([`Document::soft_placed_by`]), the others only pull
+/// on it, so they close no loop ([`Document::active_assembly`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SoftPart {
+    /// Young's modulus, MPa. Default: that of its body's material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stiffness: Option<f64>,
+    /// The joint that places the part. Default, and when that joint is gone or suppressed: the
+    /// first joint made on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_by: Option<u64>,
+}
+
+impl SoftPart {
+    /// The stiffnesses it can have, MPa: a soft gel to twice diamond.
+    pub const STIFFNESS: std::ops::RangeInclusive<f64> = 1e-3..=2.5e6;
 }
 
 /// An opt-in rule for deriving two custom drawing properties from a component name.

@@ -251,6 +251,8 @@ pub struct Built {
     pub casts: Option<Vec<Aabb3>>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// The design with its parts where the preview has them.
+    pub posed: Option<Arc<solidcraft_engine::doc::Document>>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
@@ -514,6 +516,8 @@ pub struct PreviewState {
     pub mirror_ok_set: Option<(u64, bool)>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// The design with its parts where the preview has them.
+    pub posed: Option<Arc<solidcraft_engine::doc::Document>>,
     /// The sampled lines of a joint preview (including an empty set if none resolve).
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// Flange corners from the successful preview of the current inputs only.
@@ -680,6 +684,16 @@ impl PreviewState {
         Some(crate::gpu::MovingLayer { key: self.layer_serial, slot: self.layer_slot.clone(), transform })
     }
 
+    /// The design with its parts where the preview shown has them.
+    pub(crate) fn posed(&self) -> Option<&solidcraft_engine::doc::Document> {
+        self.posed.as_deref().filter(|_| self.active && !self.rolled_back)
+    }
+
+    /// Whether [`PreviewState::moving_layer`] has a layer for this frame.
+    pub(crate) fn draws_layer(&self) -> bool {
+        self.layer.is_some() && self.active && !self.rolled_back
+    }
+
     /// This frame draws without the preview's layer: the preview is hidden for a pick, or a
     /// component's drag has the renderer's one layer. The renderer lets go of a moving scene it
     /// is not handed, and a frame that hands it the same key again would find no scene to take,
@@ -727,6 +741,7 @@ impl PreviewState {
     fn hide_scene(&mut self) {
         self.drop_layer();
         self.interaction = None;
+        self.posed = None;
         self.routes = None;
         self.flange_corners.clear();
         self.flange_faces.clear();
@@ -927,6 +942,7 @@ impl PreviewState {
                 self.axes = b.axes;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
+                self.posed = b.posed;
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
@@ -2335,6 +2351,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         align_motion: None,
         casts: None,
         centrelines: Vec::new(),
+        posed: None,
         routes: None,
         evaluated: None,
     }
@@ -2980,6 +2997,7 @@ fn build_scene(
         align_motion: None,
         casts: Some(casts),
         centrelines: Vec::new(),
+        posed: None,
         routes: None,
         evaluated: None,
     }
@@ -3760,6 +3778,7 @@ mod tests {
             align_motion: None,
             casts: None,
             centrelines: Vec::new(),
+            posed: None,
             routes: None,
             evaluated: None,
         }

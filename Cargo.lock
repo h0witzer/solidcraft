@@ -6474,6 +6474,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "softcore"
+version = "0.1.0"
+
+[[package]]
 name = "solidcore"
 version = "1.0.1"
 dependencies = [
@@ -7599,6 +7603,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "softcore",
  "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",

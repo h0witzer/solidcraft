@@ -724,7 +724,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::Component,
     handled: [id, name, parent, metadata, properties, name_split],
-    reported: [identification_color, identification_color_index, physical_override],
+    reported: [identification_color, identification_color_index, physical_override, soft],
     other: [history_hidden],
 }
 script_fields! {
@@ -776,6 +776,7 @@ fn timeline_steps(
         (doc.massless_bodies.is_empty(), "bodies excluded from mass (body.mass)"),
         (doc.body_masses.is_empty(), "masses given to bodies (body.mass)"),
         (doc.components.iter().all(|c| c.physical_override.is_none()), "component mass overrides (component.physical_override)"),
+        (doc.components.iter().all(|c| c.soft.is_none()), "soft parts (soft.set)"),
         (doc.assembly.joints.iter().all(|j| j.dynamics.iter().all(Option::is_none)), "joint dynamics (joint.dynamics)"),
         (doc.occurrences.iter().all(|o| o.bom_type.is_none()), "BOM types of placed parts (occurrence.bom_type)"),
         (doc.assembly.item_numbers.is_empty(), "saved BOM item numbers (assembly.bom.item.set)"),

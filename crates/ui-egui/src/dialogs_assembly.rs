@@ -4657,7 +4657,17 @@ enum WorldScene {
 }
 
 fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, scene: WorldScene) -> Result<Built, String> {
-    let (before, after) = (&preview.before, &preview.after);
+    let stiff = |state: &std::sync::Arc<solidcraft_engine::doc::ModelState>| {
+        // A soft part is drawn bent between what holds it (`viewport::soft_parts`), here too.
+        let soft = |id: u64| preview.doc.components.iter().any(|c| c.id == id && c.soft.is_some());
+        if matches!(scene, WorldScene::PluginRun) || !state.bodies.iter().any(|b| soft(b.component)) {
+            return state.clone();
+        }
+        let mut state = (**state).clone();
+        state.bodies.retain(|b| !soft(b.component));
+        std::sync::Arc::new(state)
+    };
+    let (before, after) = (&stiff(&preview.before), &stiff(&preview.after));
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scene {
         WorldScene::Feature => crate::preview::build(before, after, colors),
         WorldScene::JointMotion => crate::preview::build_motion(before, after, colors),
@@ -4671,6 +4681,7 @@ fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, s
             b.bounds = crate::preview::state_bounds(after);
             // The joints the preview posed: what a reader of the pose sees the preview show.
             b.joints = preview.joints.clone();
+            b.posed = Some(preview.shown_doc.clone());
             b.routes = preview.routes.take();
             Ok(b)
         }

@@ -190,6 +190,17 @@ impl Notices {
         if app.computing_since().is_none() && app.session.weld_beads_building() {
             add(&format!("welds_rebuilding:{}", app.session.uid), message("ui.weld.beads_rebuilding"), Persistent, &|_| {});
         }
+        // Soft parts being measured, and those that cannot be: drawn as modeled meanwhile.
+        for (placement, name, cannot) in crate::viewport::soft_parts::waiting(app) {
+            let id = if cannot.is_some() { "soft.stays_stiff" } else { "soft.measuring" };
+            let args = [("name", name), ("why", cannot.unwrap_or_default())];
+            let args = args.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.into(), Arg::Text(v))).collect();
+            add(&format!("{id}:{}:{placement}", app.session.uid), Text::Msg { id: MessageId(id.into()), args }, Persistent, &|n| {
+                if id == "soft.stays_stiff" {
+                    n.dismiss();
+                }
+            });
+        }
         for (window, event) in app.sketch_notices.entries(app.session.uid) {
             let text = Text::Msg { id: MessageId("sketch_finish.finished".into()), args: [("name".into(), Arg::Text(event.name.clone()))].into() };
             add(&crate::sketch_notice::key(app.session.uid, window, event), text, Lifetime::Timed { ms: crate::notice_host::STATUS_MS }, &|n| {

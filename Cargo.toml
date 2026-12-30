@@ -61,6 +61,8 @@ scx-cadir-model = "=0.1.0"
 solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
+# soft parts; its own repository for now, crates/softcore when it goes in
+softcore = { path = "../../softcore" }
 solidcraft-gpu = { path = "crates/gpu" }
 # Without its default `mesh-convert`: only the app roots (and tests) turn it on, so the kernel stub
 # build (`cargo xtask kernel-stub`) can leave it out.
