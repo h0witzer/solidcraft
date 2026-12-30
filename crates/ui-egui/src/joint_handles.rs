@@ -81,7 +81,7 @@ struct Shown {
 
 fn on_the_design(app: &SolveApp, coupled_turn: bool) -> bool {
     let s = &app.session;
-    s.doc.assembly.contact_enabled
+    s.doc.contact_stops_joints()
         || !s.pending_moves.is_empty()
         || (s.active_component != 0 && s.active_occurrence_path.is_some())
         // A planar preview can change linked/loop joints too. As in joint_drag, use live
@@ -564,6 +564,8 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64());
         Frames::Applied { step: None, checkpoint, history: app.session.history_traversals() }
     } else {
+        // As a joint drag's (`joint_drag::start`): over the design, not over a study's step.
+        app.session.end_play_preview();
         let s = &app.session;
         Frames::Shown(Box::new(Shown {
             design: s.doc.clone(),

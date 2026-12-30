@@ -956,7 +956,7 @@ impl Session {
 
     /// [`Session::placed_document`] with a joint drag's shown frame over it
     /// ([`Session::drag_moves`]): where [`Session::world_state`] has each placement.
-    pub(crate) fn shown_document(&self) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
+    pub fn shown_document(&self) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
         let drag = self.drag_moves();
         if drag.is_empty() {
             return self.placed_document();

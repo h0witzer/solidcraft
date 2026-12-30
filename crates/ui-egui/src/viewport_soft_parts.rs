@@ -10,23 +10,27 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cad_values::Vec3;
 use softcore::part::{Cannot, Place, Soft, Straight, Stuff};
 use softcore::{Quat, Solid, V3};
-use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, SoftStuff, mat_inverse, mat_mul};
-use solidcraft_engine::geom::Mesh;
+use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, SoftHold, SoftStuff, SoftTurns, mat_inverse, mat_mul};
+use solidcraft_engine::geom::{Aabb3, Mesh};
 
 use super::{GpuScene, SolveApp, c4, look_color};
-use crate::gpu::{MovingLayer, SceneSlot};
+use crate::gpu::{BlockBuilder, BlockBytes, MovingLayer, PaletteIndex, SceneBlock, SceneSlot};
 
 /// The cubes a part is measured with: some ten seconds for a coil spring, within a sixth of its
 /// real stiffness.
 const CUBES: f64 = 12_000.0;
 /// Measured parts kept for when they come back (an undo, another placement).
-const KEPT: usize = 12;
+const KEPT: usize = 24;
+/// The threads the bent parts are made ready for the renderer on.
+const THREADS: usize = 4;
 
 /// What a part is measured from.
 struct Rest {
@@ -36,7 +40,10 @@ struct Rest {
     key: u64,
 }
 
-/// The stiff parts a soft one can touch, as Softcore takes them: of each that holds it, in the
+/// A part measured once for all its placements: the first thread to ask does it, the others wait.
+type Known = Arc<OnceLock<Result<Arc<Straight>, Cannot>>>;
+
+/// The stiff parts a soft one can touch, as Softcore takes them: of each that clamps it, in the
 /// coordinates of the straight part as that hold has it, and the others, each in its own.
 struct Around {
     holds: Vec<Option<softcore::Mesh>>,
@@ -49,6 +56,8 @@ struct Bent {
     verts: Vec<V3>,
     normals: Vec<V3>,
     at: Vec<Place>,
+    /// The box around it (mm).
+    bounds: Aabb3,
     serial: u64,
     /// The same as the app's own mesh (mm), once something asks for it.
     mesh: OnceLock<Arc<Mesh>>,
@@ -76,10 +85,10 @@ impl Drop for Runner {
 }
 
 impl Runner {
-    fn start(rest: Rest, around: Around, known: Option<Arc<Straight>>, to: Vec<Place>, ctx: egui::Context) -> Option<Runner> {
+    fn start(rest: Rest, around: Around, known: Known, to: Vec<Place>, ctx: egui::Context) -> Option<Runner> {
         let told = Arc::new((Mutex::new(Told { to, ..Told::default() }), Condvar::new()));
         let mine = told.clone();
-        std::thread::Builder::new().name("soft part".into()).spawn(move || run(&rest, &around, known, &mine, &ctx)).ok()?;
+        std::thread::Builder::new().name("soft part".into()).spawn(move || run(&rest, &around, &known, &mine, &ctx)).ok()?;
         Some(Runner { told })
     }
 
@@ -95,9 +104,9 @@ impl Runner {
     }
 }
 
-fn run(rest: &Rest, around: &Around, known: Option<Arc<Straight>>, told: &(Mutex<Told>, Condvar), ctx: &egui::Context) {
+fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar), ctx: &egui::Context) {
     let lock = || told.0.lock().unwrap_or_else(|e| e.into_inner());
-    let part = known.map_or_else(|| Straight::measure(&rest.mesh, rest.stuff, &rest.held, CUBES).map(Arc::new), Ok);
+    let part = known.get_or_init(|| Straight::measure(&rest.mesh, rest.stuff, &rest.held, CUBES).map(Arc::new)).clone();
     lock().part = Some(part.clone());
     ctx.request_repaint();
     let Ok(part) = part else { return };
@@ -128,7 +137,9 @@ fn run(rest: &Rest, around: &Around, known: Option<Arc<Straight>>, told: &(Mutex
             let (mut verts, mut normals) = (Vec::new(), Vec::new());
             soft.shape(&mut verts, &mut normals);
             serial += 1;
-            lock().bent = Some(Arc::new(Bent { verts, normals, at: soft.holds(), serial, mesh: OnceLock::new() }));
+            let mut bounds = Aabb3::EMPTY;
+            verts.iter().for_each(|v| bounds.add(millimeters(v)));
+            lock().bent = Some(Arc::new(Bent { verts, normals, at: soft.holds(), bounds, serial, mesh: OnceLock::new() }));
             ctx.request_repaint();
             if let Some(rest) = Duration::from_millis(8).checked_sub(start.elapsed()) {
                 std::thread::sleep(rest);
@@ -146,9 +157,7 @@ struct Live {
     /// Its body in the world shown, and in its component.
     body: String,
     own: String,
-    /// What holds it: the other part of each joint, and where in that part's frame this one would
-    /// sit if that joint alone held it.
-    holds: Vec<(u64, Mat)>,
+    holds: Vec<SoftHold>,
     /// The other parts it touches, and what `Around` was made from.
     others: Vec<u64>,
     around: u64,
@@ -161,6 +170,9 @@ struct Live {
     runner: Runner,
     /// The vertices of the bent mesh along each of its edges, once it is measured.
     lines: Option<Vec<Vec<u32>>>,
+    skin: Option<Arc<Skin>>,
+    /// Its triangles and edges as last drawn, and what they were made from.
+    block: Option<(u64, Arc<BlockBytes>)>,
 }
 
 /// The soft parts of the design shown.
@@ -169,7 +181,7 @@ pub(crate) struct SoftParts {
     /// The design and model they were found in.
     of: Option<(Arc<Document>, Arc<ModelState>)>,
     live: BTreeMap<u64, Live>,
-    known: Vec<(u64, Arc<Straight>)>,
+    known: Vec<(u64, Known)>,
     /// The bodies drawn bent this frame, which the model scene leaves out.
     drawn: BTreeSet<String>,
     /// What the scene in the slot was built from.
@@ -188,15 +200,14 @@ pub(crate) fn drawn(app: &SolveApp) -> &BTreeSet<String> {
     &app.viewport.soft_parts.drawn
 }
 
-/// Body `name` bent as it is drawn, in the app's own terms: faces, edges and millimetres.
+/// Body `name` bent as it is drawn, in the app's own terms: faces, edges and millimeters.
 pub(crate) fn mesh(app: &SolveApp, name: &str) -> Option<Arc<Mesh>> {
     let s = &app.viewport.soft_parts;
     let l = s.drawn.contains(name).then(|| s.live.values().find(|l| l.body == name)).flatten()?;
     let (part, bent) = l.runner.told(|t| (t.part.clone(), t.bent.clone()));
     let (Some(Ok(part)), Some(bent)) = (part, bent) else { return None };
     let made = bent.mesh.get_or_init(|| {
-        let at = |v: &V3| Vec3::new(f64::from(v.x) * 1e3, f64::from(v.y) * 1e3, f64::from(v.z) * 1e3);
-        let positions: Vec<Vec3> = bent.verts.iter().map(at).collect();
+        let positions: Vec<Vec3> = bent.verts.iter().map(millimeters).collect();
         let normals = bent.normals.iter().map(|n| Vec3::new(f64::from(n.x), f64::from(n.y), f64::from(n.z))).collect();
         let (triangles, from) = part.triangles();
         let tri_face = from.iter().map(|t| l.mesh.tri_face.get(*t as usize).copied().unwrap_or_default()).collect();
@@ -205,6 +216,13 @@ pub(crate) fn mesh(app: &SolveApp, name: &str) -> Option<Arc<Mesh>> {
         Arc::new(Mesh { edges, normals, triangles: triangles.to_vec(), tri_face, positions, ..(*l.mesh).clone() })
     });
     Some(made.clone())
+}
+
+/// The box around body `name` bent as it is drawn: without its mesh being made for it.
+pub(crate) fn bounds(app: &SolveApp, name: &str) -> Option<Aabb3> {
+    let s = &app.viewport.soft_parts;
+    let l = s.drawn.contains(name).then(|| s.live.values().find(|l| l.body == name)).flatten()?;
+    l.runner.told(|t| t.bent.as_ref().map(|b| b.bounds))
 }
 
 /// Which shape the soft parts have now: another number, another shape.
@@ -235,22 +253,10 @@ pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
         for l in s.live.values() {
             l.runner.hold(&places(app, &l.holds, &l.others));
         }
-        let known = &mut s.known;
         for l in s.live.values_mut() {
-            match l.runner.told(|t| t.part.clone()) {
-                Some(Ok(part)) if !known.iter().any(|(k, _)| *k == l.key) => {
-                    known.push((l.key, part));
-                    let over = known.len().saturating_sub(KEPT);
-                    known.drain(..over);
-                }
-                Some(Err(cannot)) if !l.refused => {
-                    l.refused = true;
-                    app.set_localized_status(
-                        solidcraft_ui_text::format("soft.stays_stiff", &[("name", &l.label), ("why", &cannot.to_string())]),
-                        true,
-                    );
-                }
-                _ => {}
+            if let (false, Some(Err(cannot))) = (l.refused, l.runner.told(|t| t.part.clone())) {
+                l.refused = true;
+                app.set_localized_status(solidcraft_ui_text::format("soft.stays_stiff", &[("name", &l.label), ("why", &cannot.to_string())]), true);
             }
         }
         draw(app, &mut s, free);
@@ -277,9 +283,9 @@ fn shown_at(app: &SolveApp, occurrence: u64) -> Mat {
 }
 
 /// Where the holds have the part now, then where the other parts it touches are.
-fn places(app: &SolveApp, holds: &[(u64, Mat)], others: &[u64]) -> Vec<Place> {
-    let holds = holds.iter().map(|(other, on)| place(&mat_mul(&shown_at(app, *other), on)));
-    holds.chain(others.iter().map(|other| place(&shown_at(app, *other)))).collect()
+fn places(app: &SolveApp, holds: &[SoftHold], others: &[u64]) -> Vec<Place> {
+    let holds = solidcraft_engine::doc::soft_places(holds, &|id| shown_at(app, id));
+    holds.iter().map(place).chain(others.iter().map(|other| place(&shown_at(app, *other)))).collect()
 }
 
 /// A placement (mm) as Softcore takes it (m).
@@ -338,7 +344,17 @@ fn find(app: &SolveApp, ctx: &egui::Context, s: &mut SoftParts) {
         let live = match before.remove(&occurrence).filter(|l| l.key == rest.key && l.around == around.key) {
             Some(l) => Live { holds, others, body: name.clone(), own: body.name.clone(), label, mesh, ..l },
             None => {
-                let (key, known) = (rest.key, s.known.iter().find(|(k, _)| *k == rest.key).map(|(_, p)| p.clone()));
+                let key = rest.key;
+                let known = match s.known.iter().find(|(k, _)| *k == key) {
+                    Some((_, known)) => known.clone(),
+                    None => {
+                        let known = Known::default();
+                        s.known.push((key, known.clone()));
+                        let over = s.known.len().saturating_sub(KEPT);
+                        s.known.drain(..over);
+                        known
+                    }
+                };
                 let (to, beside) = (places(app, &holds, &others), around.key);
                 let Some(runner) = Runner::start(rest, around, known, to, ctx.clone()) else { continue };
                 Live {
@@ -353,6 +369,8 @@ fn find(app: &SolveApp, ctx: &egui::Context, s: &mut SoftParts) {
                     mesh,
                     runner,
                     lines: None,
+                    skin: None,
+                    block: None,
                 }
             }
         };
@@ -369,12 +387,16 @@ fn world_names(app: &SolveApp, doc: &Document, model: &ModelState) -> HashMap<u6
     world.bodies.iter().zip(&paths).filter_map(|(b, path)| Some((*path.last()?, b.name.clone()))).collect()
 }
 
-fn metres(p: Vec3) -> V3 {
+fn millimeters(v: &V3) -> Vec3 {
+    Vec3::new(f64::from(v.x) * 1e3, f64::from(v.y) * 1e3, f64::from(v.z) * 1e3)
+}
+
+fn meters(p: Vec3) -> V3 {
     softcore::v3((p.x * 1e-3) as f32, (p.y * 1e-3) as f32, (p.z * 1e-3) as f32)
 }
 
-/// What a soft part touches: `others`, of which those that hold it go with their holds and leave the list.
-fn around(doc: &Document, model: &ModelState, holds: &[(u64, Mat)], others: &mut Vec<u64>) -> Around {
+/// What a soft part touches: `others`, of which those that clamp it go with their holds and leave the list.
+fn around(doc: &Document, model: &ModelState, holds: &[SoftHold], others: &mut Vec<u64>) -> Around {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut shape = |occurrence: u64, to: &Mat| {
         let component = doc.occurrences.iter().find(|o| o.id == occurrence)?.component;
@@ -388,7 +410,7 @@ fn around(doc: &Document, model: &ModelState, holds: &[(u64, Mat)], others: &mut
                     to[0][2] * p.x + to[1][2] * p.y + to[2][2] * p.z + to[3][2],
                 )
             };
-            all.verts.extend(mesh.positions.iter().map(|p| metres(put(p))));
+            all.verts.extend(mesh.positions.iter().map(|p| meters(put(p))));
             all.tris.extend(mesh.triangles.iter().map(|t| t.map(|i| i + first)));
         }
         // to the micron: the same part in the same place counts as the same
@@ -396,8 +418,9 @@ fn around(doc: &Document, model: &ModelState, holds: &[(u64, Mat)], others: &mut
         (occurrence, &all.tris).hash(&mut h);
         (!all.tris.is_empty()).then_some(all)
     };
-    let held = holds.iter().map(|(by, on)| if others.contains(by) { shape(*by, &mat_inverse(on)?) } else { None }).collect();
-    others.retain(|id| !holds.iter().any(|(by, _)| by == id));
+    let clamps = |h: &SoftHold, id: u64| h.by == id && h.turns == SoftTurns::No;
+    let held = holds.iter().map(|h| if others.iter().any(|id| clamps(h, *id)) { shape(h.by, &mat_inverse(&h.on)?) } else { None }).collect();
+    others.retain(|id| !holds.iter().any(|h| clamps(h, *id)));
     let mut meshes = Vec::new();
     others.retain(|id| shape(*id, &IDENTITY).map(|m| meshes.push(m)).is_some());
     Around { holds: held, others: meshes, key: h.finish() }
@@ -405,7 +428,7 @@ fn around(doc: &Document, model: &ModelState, holds: &[(u64, Mat)], others: &mut
 
 fn rest(mesh: &Mesh, stuff: SoftStuff, held: Vec<Vec<u32>>) -> Rest {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let verts: Vec<V3> = mesh.positions.iter().map(|p| metres(*p)).collect();
+    let verts: Vec<V3> = mesh.positions.iter().map(|p| meters(*p)).collect();
     verts.iter().for_each(|v| [v.x, v.y, v.z].map(f32::to_bits).hash(&mut h));
     (&mesh.triangles, &held).hash(&mut h);
     [stuff.young, stuff.poisson, stuff.density].map(f64::to_bits).hash(&mut h);
@@ -413,37 +436,59 @@ fn rest(mesh: &Mesh, stuff: SoftStuff, held: Vec<Vec<u32>>) -> Rest {
     Rest { mesh: softcore::Mesh { verts, tris: mesh.triangles.clone() }, stuff, held, key: h.finish() }
 }
 
-/// The scene of the soft parts as they are now, and which bodies it draws.
+/// The scene of the soft parts as they are now, and which bodies it draws. Each is a block of its
+/// own, so that one at rest is neither built nor sent to the renderer again.
 fn draw(app: &SolveApp, s: &mut SoftParts, free: bool) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let mut now = Vec::new();
+    let mut scene = GpuScene::default();
+    let (mut drawn, mut due) = (BTreeSet::new(), Vec::new());
+    let model = s.of.as_ref().map(|(_, m)| m.clone());
     if free {
-        for l in s.live.values_mut().filter(|l| app.body_drawn(&l.body)) {
+        for (id, l) in s.live.iter_mut().filter(|(_, l)| app.body_drawn(&l.body)) {
             let (part, bent) = l.runner.told(|t| (t.part.clone(), t.bent.clone()));
             let (Some(Ok(part)), Some(bent)) = (part, bent) else { continue };
-            let lines = l.lines.get_or_insert_with(|| edge_lines(&l.mesh, &part)).clone();
-            let to = places(app, &l.holds, &[]);
-            (&l.body, l.key, bent.serial).hash(&mut h);
-            to.iter().for_each(|(q, p)| [q.v.x, q.v.y, q.v.z, q.w, p.x, p.y, p.z].map(f32::to_bits).hash(&mut h));
-            now.push((l.body.clone(), l.own.clone(), l.mesh.clone(), part, bent, lines, to));
+            let Some(body) = model.as_ref().and_then(|m| m.body(&l.own)) else { continue };
+            l.lines.get_or_insert_with(|| edge_lines(&l.mesh, &part));
+            let (paint, to) = (Paint::of(app, &mut scene, body), places(app, &l.holds, &[]));
+            let mut made = std::collections::hash_map::DefaultHasher::new();
+            paint.hash(&mut made);
+            let of = made.finish();
+            let skin = match l.skin.take().filter(|s| s.paint == of) {
+                Some(skin) => skin,
+                None => Arc::new(Skin::new(&l.mesh, &part, &paint, of)),
+            };
+            l.skin = Some(skin.clone());
+            (l.key, bent.serial).hash(&mut made);
+            to.iter().for_each(|(q, p)| [q.v.x, q.v.y, q.v.z, q.w, p.x, p.y, p.z].map(f32::to_bits).hash(&mut made));
+            let made = made.finish();
+            (id, made).hash(&mut h);
+            drawn.insert(l.body.clone());
+            if l.block.as_ref().is_none_or(|(of, _)| *of != made) {
+                due.push(Due { id: *id, made, part, bent, skin, ink: paint.ink, to });
+            }
         }
     }
     (Arc::as_ptr(&app.session.doc) as usize, app.ui.visual_style).hash(&mut h);
-    let drawn: BTreeSet<String> = now.iter().map(|n| n.0.clone()).collect();
     let key = h.finish() | 1;
     // A scene the renderer let go of (a frame without this layer) is handed over again.
     if key == s.built && drawn == s.drawn {
         return;
     }
+    let built = side_by_side(&due, |d| s.live.get(&d.id).map(|l| (d.made, bend(&l.mesh, l.lines.as_deref().unwrap_or_default(), d))));
+    for (d, block) in due.iter().zip(built) {
+        if let Some(l) = s.live.get_mut(&d.id) {
+            l.block = block;
+        }
+    }
+    for (id, l) in s.live.iter().filter(|(_, l)| drawn.contains(&l.body)) {
+        let mut of = std::collections::hash_map::DefaultHasher::new();
+        ("soft part", id).hash(&mut of);
+        scene.blocks.extend(l.block.as_ref().map(|(_, bytes)| SceneBlock { key: of.finish(), bytes: bytes.clone() }));
+    }
     s.built = if drawn.is_empty() { 0 } else { key };
     s.drawn = drawn;
-    if now.is_empty() {
+    if scene.blocks.is_empty() {
         return;
-    }
-    let mut scene = GpuScene::default();
-    for (_, own, mesh, part, bent, lines, to) in &now {
-        let Some(b) = s.of.as_ref().and_then(|(_, m)| m.body(own)) else { continue };
-        put(app, &mut scene, b, mesh, part, bent, lines, to);
     }
     s.key += 1;
     if let Ok(mut slot) = s.slot.lock() {
@@ -451,43 +496,118 @@ fn draw(app: &SolveApp, s: &mut SoftParts, free: bool) {
     }
 }
 
-/// Along which vertices of the bent mesh each of the body's edges runs.
-fn edge_lines(mesh: &Mesh, part: &Straight) -> Vec<Vec<u32>> {
-    mesh.edges.iter().map(|e| part.line(&e.iter().map(|p| metres(*p)).collect::<Vec<V3>>()).unwrap_or_default()).collect()
+/// `f` of each of `all`, worked out side by side: this thread and some others take the next one
+/// as they come free.
+fn side_by_side<T: Sync, R: Send>(all: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let some = || {
+        let mut mine = Vec::new();
+        while let (i, Some(one)) = {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            (i, all.get(i))
+        } {
+            mine.push((i, f(one)));
+        }
+        mine
+    };
+    let others = std::thread::available_parallelism().map_or(1, usize::from).min(THREADS).min(all.len()).saturating_sub(1);
+    let mut done = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..others).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, some).ok()).collect();
+        let mut done = some();
+        done.extend(threads.into_iter().filter_map(|t| t.join().ok()).flatten());
+        done
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn put(app: &SolveApp, scene: &mut GpuScene, b: &ModelBody, mesh: &Mesh, part: &Straight, bent: &Bent, lines: &[Vec<u32>], to: &[Place]) {
-    let tk = super::Tokens::get();
-    let look = super::resolve_appearance(app, &app.session.doc, b);
-    let base = look.component.or(look.body).unwrap_or(tk.body);
-    let mut colour = |c: egui::Color32, pbr| {
-        let i = scene.color(c4(c));
-        Arc::make_mut(&mut scene.palette).set_material(i, super::finish(c, pbr));
-        i
-    };
-    let own = colour(base, look.pbr);
-    let faces: HashMap<u32, _> = look.face_looks.iter().map(|(f, l)| (*f as u32, colour(look_color(l), l.pbr))).collect();
-    let mut verts = bent.verts.clone();
-    part.carry(&mut verts, &bent.at, to);
-    let at = |i: u32| verts.get(i as usize).map_or([0.0; 3], |v| [v.x * 1e3, v.y * 1e3, v.z * 1e3]);
-    let out = |i: u32| bent.normals.get(i as usize).map_or([0.0; 3], |n| [n.x, n.y, n.z]);
-    let (shaded, edges, _) = super::style_flags(app.ui.visual_style);
-    let (tris, from) = part.triangles();
-    if shaded {
-        for (t, from) in tris.iter().zip(from) {
-            let c = mesh.tri_face.get(*from as usize).and_then(|f| faces.get(f)).copied().unwrap_or(own);
-            t.iter().for_each(|i| scene.tri(at(*i), out(*i), c));
-        }
+/// Along which vertices of the bent mesh each of the body's edges runs.
+fn edge_lines(mesh: &Mesh, part: &Straight) -> Vec<Vec<u32>> {
+    mesh.edges.iter().map(|e| part.line(&e.iter().map(|p| meters(*p)).collect::<Vec<V3>>()).unwrap_or_default()).collect()
+}
+
+/// Which colors of the scene a part is drawn in: its own, those of faces with one of their own,
+/// and its edges' where they are drawn.
+#[derive(Hash)]
+struct Paint {
+    own: Option<PaletteIndex>,
+    faces: BTreeMap<u32, PaletteIndex>,
+    ink: Option<PaletteIndex>,
+}
+
+impl Paint {
+    fn of(app: &SolveApp, scene: &mut GpuScene, b: &ModelBody) -> Paint {
+        let tk = super::Tokens::get();
+        let look = super::resolve_appearance(app, &app.session.doc, b);
+        let base = look.component.or(look.body).unwrap_or(tk.body);
+        let mut color = |c: egui::Color32, pbr| {
+            let i = scene.color(c4(c));
+            Arc::make_mut(&mut scene.palette).set_material(i, super::finish(c, pbr));
+            i
+        };
+        let (shaded, edges, _) = super::style_flags(app.ui.visual_style);
+        let own = shaded.then(|| color(base, look.pbr));
+        let faces = look.face_looks.iter().map(|(f, l)| (*f as u32, color(look_color(l), l.pbr))).collect();
+        let ink = (edges || !shaded).then(|| scene.color(c4(if shaded { tk.body_edge } else { super::wire_ink() })));
+        Paint { own, faces, ink }
     }
-    if edges || !shaded {
-        let ink = scene.color(c4(if shaded { tk.body_edge } else { super::wire_ink() }));
+}
+
+/// A part to draw anew: as it is bent, in which colors, and where its joints have it now.
+struct Due {
+    id: u64,
+    /// What its block is made from ([`Live::block`]).
+    made: u64,
+    part: Arc<Straight>,
+    bent: Arc<Bent>,
+    skin: Arc<Skin>,
+    ink: Option<PaletteIndex>,
+    to: Vec<Place>,
+}
+
+/// How a part's bent mesh goes to the renderer: each vertex once for every color it is drawn in,
+/// and the corners of the triangles among them, which stay the same while it bends.
+struct Skin {
+    /// What it is colored by.
+    paint: u64,
+    verts: Vec<(u32, PaletteIndex)>,
+    corners: Arc<Vec<Range<u32>>>,
+}
+
+impl Skin {
+    fn new(mesh: &Mesh, part: &Straight, paint: &Paint, of: u64) -> Skin {
+        let (mut verts, mut corners, mut at) = (Vec::new(), Vec::new(), HashMap::new());
+        if let Some(own) = paint.own {
+            let (tris, from) = part.triangles();
+            for (t, from) in tris.iter().zip(from) {
+                let c = *mesh.tri_face.get(*from as usize).and_then(|f| paint.faces.get(f)).unwrap_or(&own);
+                for i in t {
+                    let k = *at.entry((*i, c)).or_insert_with(|| {
+                        verts.push((*i, c));
+                        verts.len() as u32 - 1
+                    });
+                    corners.push(k..k + 1);
+                }
+            }
+        }
+        Skin { paint: of, verts, corners: Arc::new(corners) }
+    }
+}
+
+/// A part's triangles and edges as bent, brought to where its joints hold it now.
+fn bend(mesh: &Mesh, lines: &[Vec<u32>], Due { part, bent, skin, ink, to, .. }: &Due) -> Arc<BlockBytes> {
+    let now = part.carried(&bent.verts, &bent.at, to);
+    let at = |i: u32| now.get(i as usize).map_or([0.0; 3], |v| [v.x * 1e3, v.y * 1e3, v.z * 1e3]);
+    let out = |i: u32| bent.normals.get(i as usize).map_or([0.0; 3], |n| [n.x, n.y, n.z]);
+    let mut block = BlockBuilder::default();
+    if let Some(ink) = ink {
         let marked = |list: &[bool], i: usize| list.get(i).copied().unwrap_or(false);
         let shown = lines.iter().enumerate().filter(|(i, _)| !marked(&mesh.seams, *i) && !marked(&mesh.smooth_edges, *i));
         for w in shown.flat_map(|(_, l)| l.windows(2)) {
             if let [a, b] = w {
-                scene.line(at(*a), at(*b), ink, 1.0, false);
+                block.line(at(*a), at(*b), *ink, 1.0);
             }
         }
     }
+    block.freeze_sharing(skin.verts.iter().map(|(i, c)| (at(*i), out(*i), *c)), &skin.corners)
 }

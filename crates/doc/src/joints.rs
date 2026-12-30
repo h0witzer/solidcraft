@@ -6081,10 +6081,9 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
     }
 }
 
-/// What joint `j` holds part `occurrence` by: the other part, and where in that part's frame
-/// `occurrence` would sit if this joint alone held it, at the values the design has. None when
+/// How joint `j` holds soft part `occurrence`, at the values the design has. None when
 /// `occurrence` is not one of its two parts or an origin can't be found.
-pub fn held_from(doc: &Document, st: &ModelState, j: &Joint, occurrence: u64) -> Option<(u64, Mat)> {
+pub fn held_from(doc: &Document, st: &ModelState, j: &Joint, occurrence: u64) -> Option<crate::SoftHold> {
     let from_a = j.b.occurrence == occurrence;
     if from_a == (j.a.occurrence == occurrence) {
         return None;
@@ -6094,8 +6093,13 @@ pub fn held_from(doc: &Document, st: &ModelState, j: &Joint, occurrence: u64) ->
     let mut q = j.values.clone();
     q.resize(j.kind.dofs().len(), 0.0);
     clamp(j, &mut q);
-    let other = if from_a { j.a.occurrence } else { j.b.occurrence };
-    Some((other, through(j, &(fa, fb), &q, from_a, &IDENTITY)?))
+    let (by, own) = if from_a { (j.a.occurrence, &fb) } else { (j.b.occurrence, &fa) };
+    let turns = match j.kind {
+        JointKind::Revolute => crate::SoftTurns::About(apply_vector(own, Vec3::Z)),
+        JointKind::Ball => crate::SoftTurns::Any,
+        _ => crate::SoftTurns::No,
+    };
+    Some(crate::SoftHold { by, on: through(j, &(fa, fb), &q, from_a, &IDENTITY)?, at: apply_point(own, Vec3::ZERO), turns })
 }
 
 /// The values of joint `j` that come nearest to holding both its parts where the design places

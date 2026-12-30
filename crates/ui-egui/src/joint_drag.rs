@@ -275,7 +275,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         }
         // The point grabbed with the placement shown, moves not captured included, so a part an
         // exploded view shows apart is taken where it is drawn (#25873).
-        let placed = app.session.placed_document();
+        let placed = app.session.shown_document();
         let Some(local) = placed.path_placement(&path).and_then(|(_, world)| mat_inverse(&world)).map(|inv| apply_point(&inv, at)) else {
             return false;
         };
@@ -350,8 +350,8 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let shown_path = path.get(..=chosen_idx).map(<[u64]>::to_vec).unwrap_or_default();
     // The point grabbed with the placement shown, moves not captured included, so a part an
     // exploded view shows apart or a non-first copy of an ordinary sub-assembly is taken where it
-    // is drawn (#25873).
-    let placed = app.session.placed_document();
+    // is drawn (#25873). So is one a study's step shows elsewhere.
+    let placed = app.session.shown_document();
     let Some(local) = mat_inverse(&world_of(&placed, occurrence, &shown_path)).map(|inv| apply_point(&inv, at)) else { return false };
     let pointer = match shown_to_solve(&s.doc, occurrence, &[], &shown_path) {
         Some(to_solve) => apply_point(&to_solve, at),
@@ -368,10 +368,13 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let normal = proj.ray(p).1;
     let pivot = if app.preferences.joint_drag_trackball { pivot(app, occurrence, &sol.fixed) } else { None };
     let revision = app.session.design_revision();
+    // A study's step shown (`motion.play` with `preview`) ends here: the frames say where the parts
+    // are over the design's world, and over the step's each part it had moved was moved twice.
+    app.session.end_play_preview();
     let s = &app.session;
     let frames = if on_the_design(app) {
         Frames::Applied { step: None, behind: false }
-    } else if s.doc.assembly.contact_enabled {
+    } else if s.doc.contact_stops_joints() {
         // The frames run on a copy of the session as it is now; should it take no commands, on
         // the design, as before.
         match s.scratch().compute_commands(&[], None) {
@@ -619,7 +622,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                 d.ahead = (ch.behind && d.pivot.is_some()).then_some(aimed);
             } else if let Frames::Applied { step, behind } = &mut d.frames {
                 let mut params = reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed, (d.scope, d.joints.as_ref()));
-                if app.session.doc.assembly.contact_enabled {
+                if app.session.doc.contact_stops_joints() {
                     params["frame_checks"] = json!(frame_checks());
                 }
                 let (pushed, short);
@@ -1348,6 +1351,35 @@ mod tests {
         h.frames(2);
         assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc), "showing the view changes the moves only");
         assert!(h.app.session.play_preview.is_none() && h.app.session.drag_preview.is_none(), "the preview ends with the moves it was shown over");
+    }
+
+    /// A drag that takes the arm where a previewed study step shows it: the arm is drawn where the
+    /// drag has it, under the pointer, not moved once more over the step's place, and the release
+    /// leaves it there.
+    #[test]
+    fn a_part_taken_where_a_play_preview_shows_it_is_drawn_where_the_drag_has_it() {
+        let (mut h, end, ..) = hinged_arm();
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        run(&mut h, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
+        run(&mut h, "motion.play", json!({"study": "Swing", "step": 5, "preview": true}));
+        h.frames(2);
+        let along = |degrees: f64| Vec3::new(55.0 * degrees.to_radians().cos(), 55.0 * degrees.to_radians().sin(), 10.0);
+        let (a, b) = (screen(&mut h, along(45.0)), screen(&mut h, along(80.0)));
+        press_and_move(&mut h, a, b);
+        assert!(h.app.viewport.joint_drag.is_some() && h.app.session.play_preview.is_none(), "the drag takes over from the step");
+        let world = crate::viewport::joint_motions::world(&h.app).expect("drawn by moving the bodies");
+        let i = world.bodies.iter().position(|body| body.mesh().bounds().max.x > 50.0).expect("the arm, where the design has it");
+        let shown = crate::viewport::joint_motions::moved_by(&h.app, i).expect("the arm is drawn moved");
+        assert!(apply_point(&shown, along(0.0)).dist(along(80.0)) < 0.5, "{:?}", apply_point(&shown, along(0.0)));
+        release(&mut h, b);
+        assert!(arm_at(&h, end).dist(apply_point(&shown, end)) < 0.5, "{:?}", arm_at(&h, end));
     }
 
     /// A drag that began on the canvas keeps turning the arm while the pointer is over a floating

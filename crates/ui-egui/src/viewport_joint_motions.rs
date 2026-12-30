@@ -117,14 +117,8 @@ pub(crate) fn follow(app: &mut SolveApp) {
     // view shown, a free move), shows nothing any more: its frame and poses go, so they don't draw
     // over the new moves, and the next drag or study starts from the design.
     let s = &mut app.session;
-    if let Some(shown) = s.play_preview.as_ref().filter(|p| !Arc::ptr_eq(&p.design, &s.doc) || p.pending != s.pending_moves) {
-        if s.drag_preview.as_ref().is_some_and(|d| Arc::ptr_eq(&d.design, &shown.design)) {
-            s.drag_preview = None;
-        }
-        if shown.poses {
-            s.pending_poses = None;
-        }
-        s.play_preview = None;
+    if s.play_preview.as_ref().is_some_and(|p| !Arc::ptr_eq(&p.design, &s.doc) || p.pending != s.pending_moves) {
+        s.end_play_preview();
     }
     let motions = app.viewport.joint_motions.take();
     app.viewport.joint_motions = next(app, motions);

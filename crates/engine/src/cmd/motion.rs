@@ -1885,7 +1885,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         return play_preview(s, &raw, clamped, cmd);
     }
     // Applying a step ends a preview: the design it was shown over is the one this play changes.
-    end_play_preview(s);
+    s.end_play_preview();
     let before = positions(s);
     let model_keyed = raw.has_model_keys();
     let prev_state = if model_keyed {
@@ -2017,7 +2017,7 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
     // The world the steps are shown over: placed once, without any shown frame's moves or poses.
     let current = s.play_preview.as_ref().is_some_and(|b| std::sync::Arc::ptr_eq(&b.design, &s.doc) && b.pending == s.pending_moves);
     if !current {
-        end_play_preview(s);
+        s.end_play_preview();
         let shown = s.drag_preview.take();
         let world = s.world_state();
         s.drag_preview = shown;
@@ -2070,14 +2070,16 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
     Ok(reply)
 }
 
-/// End the steps `motion.play` previews: its frame, and the poses it showed, go away.
-fn end_play_preview(s: &mut Session) {
-    let Some(shown) = s.play_preview.take() else { return };
-    if s.drag_preview.as_ref().is_some_and(|d| std::sync::Arc::ptr_eq(&d.design, &shown.design)) {
-        s.drag_preview = None;
-    }
-    if shown.poses {
-        s.pending_poses = None;
+impl Session {
+    /// End the steps `motion.play` previews: its frame, and the poses it showed, go away.
+    pub fn end_play_preview(&mut self) {
+        let Some(shown) = self.play_preview.take() else { return };
+        if self.drag_preview.as_ref().is_some_and(|d| std::sync::Arc::ptr_eq(&d.design, &shown.design)) {
+            self.drag_preview = None;
+        }
+        if shown.poses {
+            self.pending_poses = None;
+        }
     }
 }
 

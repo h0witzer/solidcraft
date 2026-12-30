@@ -1511,6 +1511,36 @@ impl BlockBuilder {
         self.vertices.len() / TRI_SIZE
     }
 
+    /// As [`BlockBuilder::freeze`], with one opaque closed body whose triangles share their
+    /// vertices: each vertex once (where it is, its normal, its color), and in `corners` a run of
+    /// one vertex for every corner of every triangle. While the same `corners` come back only the
+    /// vertices are uploaded: a surface bent anew for every frame sends a sixth of the bytes.
+    pub fn freeze_sharing(
+        mut self,
+        vertices: impl ExactSizeIterator<Item = ([f32; 3], [f32; 3], PaletteIndex)>,
+        corners: &Arc<Vec<std::ops::Range<u32>>>,
+    ) -> Arc<BlockBytes> {
+        self.vertices.reserve(vertices.len() * TRI_SIZE);
+        self.begin_body();
+        for (p, n, c) in vertices {
+            let words = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), n[0].to_bits(), n[1].to_bits(), n[2].to_bits(), c.0, NO_VALUE];
+            let mut record = [0u8; TRI_SIZE];
+            for (w, slot) in words.iter().zip(record.as_chunks_mut::<4>().0) {
+                *slot = w.to_le_bytes();
+            }
+            self.vertices.extend_from_slice(&record);
+            if let Some((_, [lo, hi])) = &mut self.spanning {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        self.end_body();
+        let bytes = Arc::unwrap_or_clone(self.freeze());
+        Arc::new(BlockBytes { opaque: corners.clone(), closed: corners.clone(), ..bytes })
+    }
+
     /// The block, frozen for the scene and the GPU cache.
     pub fn freeze(self) -> Arc<BlockBytes> {
         Arc::new(BlockBytes {
@@ -2462,7 +2492,8 @@ fn class_gpu(
         *uploaded += bytes.len() as u64;
         return upload(device, "sc_block_class", &bytes, TRI_SIZE).map(ClassGpu::Unindexed);
     }
-    if runs.len() <= MAX_RUNS {
+    // Shared corners ([`BlockBuilder::freeze_sharing`]) are no triangles in a row, however few.
+    if runs.len() <= MAX_RUNS && runs.iter().all(|r| r.len() % 3 == 0) {
         return Some(ClassGpu::Runs(runs.clone()));
     }
     if let (Some((ClassGpu::Indexed { indices, count }, _)), true) = (old, same_runs) {

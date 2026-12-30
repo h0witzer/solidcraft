@@ -8674,8 +8674,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         (m, carry(b).map_or(place, |c| solidcraft_engine::doc::mat_mul(&c, &place)))
     };
     let body_box = |i: usize, b: &solidcraft_engine::doc::ModelBody| {
-        if let Some(bent) = soft_parts::mesh(app, &b.name) {
-            return Some(solidcraft_engine::geom::MeshGeom::bounds(&*bent));
+        if let Some(bent) = soft_parts::bounds(app, &b.name) {
+            return Some(bent);
         }
         let (_, bb) = bounds.get(i)?;
         let Some(c) = carry(b) else { return Some(*bb) };

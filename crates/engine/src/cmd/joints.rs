@@ -4176,7 +4176,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         from.into_iter().filter(|(id, q)| s.doc.assembly.joints.iter().find(|j| j.id == *id).is_some_and(|j| j.values != *q)).collect();
     // With contact sets on, the jump to `from` would not be checked for parts passing into each
     // other (a joint drag sends none then: its frames run on the design).
-    if !from.is_empty() && s.doc.assembly.contact_enabled {
+    if !from.is_empty() && s.doc.contact_stops_joints() {
         return Err(bad(cmd, "`from` can't be used with contact sets on: the move to it isn't checked for contact"));
     }
     let mut seeded: BTreeSet<u64> = from.iter().map(|(id, _)| *id).collect();
@@ -4197,7 +4197,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let mut stopped_by_budget = None;
     let reached = match &r {
         // Only a reach that moves something touches the design (and so adds an undo step).
-        Ok(x) if !x.values.is_empty() && s.doc.assembly.contact_enabled => {
+        Ok(x) if !x.values.is_empty() && s.doc.contact_stops_joints() => {
             // With contact sets on, the joints go toward the values found as joint.drive moves
             // them, stopping where two parts of a set would pass into each other (#14682). No
             // value is held on the way: the loops close from each step, so a loop the values
