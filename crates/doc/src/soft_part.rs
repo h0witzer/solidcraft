@@ -1,6 +1,6 @@
 //! Soft parts: which joints hold them, which one places them, and what they are made of.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::joints::Joint;
 use crate::physical_material::{Elasticity, PropertyData};
@@ -55,6 +55,33 @@ impl Document {
                 (occurrence, joints)
             })
             .collect()
+    }
+
+    /// The placements of soft parts. A contact set stops no joint at them: they give way.
+    pub fn soft_placements(&self) -> BTreeSet<u64> {
+        let soft: BTreeSet<u64> = self.components.iter().filter(|c| c.soft.is_some()).map(|c| c.id).collect();
+        self.occurrences.iter().filter(|o| soft.contains(&o.component)).map(|o| o.id).collect()
+    }
+
+    /// The stiff placements that soft `occurrence` touches: those under another member of a contact
+    /// set it is in, by the pairing contact sets have for stiff parts.
+    pub fn touched_by_soft(&self, occurrence: u64) -> Vec<u64> {
+        let a = &self.assembly;
+        let sets: Vec<&Vec<u64>> = a.contact_sets.iter().filter(|s| !s.suppressed).map(|s| &s.occurrences).collect();
+        if !a.contact_enabled || (sets.is_empty() && !a.contact_all) {
+            return Vec::new();
+        }
+        let soft = self.soft_placements();
+        let up = |id: u64| {
+            let first = self.occurrences.iter().find(|o| o.id == id);
+            let above = |o: &&crate::Occurrence| if o.parent == 0 { None } else { self.occurrence_of(o.parent) };
+            std::iter::successors(first, above).take(crate::MAX_PLACEMENT_DEPTH).map(|o| o.id).collect::<Vec<u64>>()
+        };
+        let own = up(occurrence);
+        let member = |path: &[u64], set: &[u64]| path.iter().find(|id| set.contains(id)).copied();
+        let meets =
+            |other: &[u64]| a.contact_all || sets.iter().any(|set| matches!((member(&own, set), member(other, set)), (Some(x), Some(y)) if x != y));
+        self.occurrences.iter().map(|o| o.id).filter(|id| *id != occurrence && !soft.contains(id) && meets(&up(*id))).collect()
     }
 
     /// The joints between placement `occurrence` and something else.

@@ -770,6 +770,7 @@ impl ContactGeometry {
         let bodies = bodies_under(s, &sets.iter().flatten().copied().collect(), &mut step, BodySetup::Sweep)?;
         let mut out = Self { bodies, pairs: Vec::new(), step, measured: Measured::default() };
         let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
+        let soft = s.doc.soft_placements();
         let mut pairs = BTreeSet::new();
         for set in sets {
             let has_root = set.contains(&0);
@@ -777,6 +778,7 @@ impl ContactGeometry {
                 .bodies
                 .iter()
                 .enumerate()
+                .filter(|(_, b)| !b.path.last().is_some_and(|id| soft.contains(id)))
                 .filter_map(|(i, b)| {
                     if b.path.is_empty() {
                         has_root.then(|| (i, (MemberKey::RootBody(b.name.clone()), b.name.clone())))

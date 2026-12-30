@@ -6,6 +6,7 @@
 //! have what holds the part: in the design, or in the frame of a joint drag, a drive or a study
 //! shown now (`Session::drag_moves`). The bent mesh it gives back goes to the renderer's one
 //! moving layer. A part that has come to rest costs nothing until something that holds it moves.
+//! The stiff parts in a contact set with it go to the thread as their own meshes: it gives way to them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -14,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use cad_values::Vec3;
 use softcore::part::{Cannot, Place, Soft, Straight, Stuff};
-use softcore::{Quat, V3};
-use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, SoftStuff, mat_mul};
+use softcore::{Quat, Solid, V3};
+use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, SoftStuff, mat_inverse, mat_mul};
 use solidcraft_engine::geom::Mesh;
 
 use super::{GpuScene, SolveApp, c4, look_color};
@@ -32,6 +33,14 @@ struct Rest {
     mesh: softcore::Mesh,
     stuff: Stuff,
     held: Vec<Vec<u32>>,
+    key: u64,
+}
+
+/// The stiff parts a soft one can touch, as Softcore takes them: of each that holds it, in the
+/// coordinates of the straight part as that hold has it, and the others, each in its own.
+struct Around {
+    holds: Vec<Option<softcore::Mesh>>,
+    others: Vec<softcore::Mesh>,
     key: u64,
 }
 
@@ -67,10 +76,10 @@ impl Drop for Runner {
 }
 
 impl Runner {
-    fn start(rest: Rest, known: Option<Arc<Straight>>, to: Vec<Place>, ctx: egui::Context) -> Option<Runner> {
+    fn start(rest: Rest, around: Around, known: Option<Arc<Straight>>, to: Vec<Place>, ctx: egui::Context) -> Option<Runner> {
         let told = Arc::new((Mutex::new(Told { to, ..Told::default() }), Condvar::new()));
         let mine = told.clone();
-        std::thread::Builder::new().name("soft part".into()).spawn(move || run(&rest, known, &mine, &ctx)).ok()?;
+        std::thread::Builder::new().name("soft part".into()).spawn(move || run(&rest, &around, known, &mine, &ctx)).ok()?;
         Some(Runner { told })
     }
 
@@ -86,14 +95,16 @@ impl Runner {
     }
 }
 
-fn run(rest: &Rest, known: Option<Arc<Straight>>, told: &(Mutex<Told>, Condvar), ctx: &egui::Context) {
+fn run(rest: &Rest, around: &Around, known: Option<Arc<Straight>>, told: &(Mutex<Told>, Condvar), ctx: &egui::Context) {
     let lock = || told.0.lock().unwrap_or_else(|e| e.into_inner());
     let part = known.map_or_else(|| Straight::measure(&rest.mesh, rest.stuff, &rest.held, CUBES).map(Arc::new), Ok);
     lock().part = Some(part.clone());
     ctx.request_repaint();
     let Ok(part) = part else { return };
     let Some(first) = lock().to.first().copied() else { return };
-    let mut soft = Soft::new(part, first);
+    let solid = |m: &softcore::Mesh| Arc::new(Solid::new(m));
+    let holds: Vec<_> = around.holds.iter().map(|m| m.as_ref().map(solid)).collect();
+    let mut soft = Soft::among(part, first, &holds, &around.others.iter().map(solid).collect::<Vec<_>>());
     let (mut serial, mut last, mut shown) = (0, Instant::now(), false);
     loop {
         let (to, ended) = {
@@ -138,6 +149,9 @@ struct Live {
     /// What holds it: the other part of each joint, and where in that part's frame this one would
     /// sit if that joint alone held it.
     holds: Vec<(u64, Mat)>,
+    /// The other parts it touches, and what `Around` was made from.
+    others: Vec<u64>,
+    around: u64,
     key: u64,
     /// What the design calls the part.
     label: String,
@@ -219,7 +233,7 @@ pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
     if any && app.viewport.gpu.is_some() {
         find(app, ctx, &mut s);
         for l in s.live.values() {
-            l.runner.hold(&places(app, &l.holds));
+            l.runner.hold(&places(app, &l.holds, &l.others));
         }
         let known = &mut s.known;
         for l in s.live.values_mut() {
@@ -262,8 +276,10 @@ fn shown_at(app: &SolveApp, occurrence: u64) -> Mat {
     m
 }
 
-fn places(app: &SolveApp, holds: &[(u64, Mat)]) -> Vec<Place> {
-    holds.iter().map(|(other, on)| place(&mat_mul(&shown_at(app, *other), on))).collect()
+/// Where the holds have the part now, then where the other parts it touches are.
+fn places(app: &SolveApp, holds: &[(u64, Mat)], others: &[u64]) -> Vec<Place> {
+    let holds = holds.iter().map(|(other, on)| place(&mat_mul(&shown_at(app, *other), on)));
+    holds.chain(others.iter().map(|other| place(&shown_at(app, *other)))).collect()
 }
 
 /// A placement (mm) as Softcore takes it (m).
@@ -317,13 +333,27 @@ fn find(app: &SolveApp, ctx: &egui::Context, s: &mut SoftParts) {
             }
         }
         let rest = rest(&mesh, stuff, held);
-        let live = match before.remove(&occurrence).filter(|l| l.key == rest.key) {
-            Some(l) => Live { holds, body: name.clone(), own: body.name.clone(), label, mesh, ..l },
+        let mut others = doc.touched_by_soft(occurrence);
+        let around = around(&doc, &model, &holds, &mut others);
+        let live = match before.remove(&occurrence).filter(|l| l.key == rest.key && l.around == around.key) {
+            Some(l) => Live { holds, others, body: name.clone(), own: body.name.clone(), label, mesh, ..l },
             None => {
                 let (key, known) = (rest.key, s.known.iter().find(|(k, _)| *k == rest.key).map(|(_, p)| p.clone()));
-                let to = places(app, &holds);
-                let Some(runner) = Runner::start(rest, known, to, ctx.clone()) else { continue };
-                Live { body: name.clone(), own: body.name.clone(), label, refused: false, holds, key, mesh, runner, lines: None }
+                let (to, beside) = (places(app, &holds, &others), around.key);
+                let Some(runner) = Runner::start(rest, around, known, to, ctx.clone()) else { continue };
+                Live {
+                    body: name.clone(),
+                    own: body.name.clone(),
+                    label,
+                    refused: false,
+                    holds,
+                    others,
+                    around: beside,
+                    key,
+                    mesh,
+                    runner,
+                    lines: None,
+                }
             }
         };
         s.live.insert(occurrence, live);
@@ -341,6 +371,36 @@ fn world_names(app: &SolveApp, doc: &Document, model: &ModelState) -> HashMap<u6
 
 fn metres(p: Vec3) -> V3 {
     softcore::v3((p.x * 1e-3) as f32, (p.y * 1e-3) as f32, (p.z * 1e-3) as f32)
+}
+
+/// What a soft part touches: `others`, of which those that hold it go with their holds and leave the list.
+fn around(doc: &Document, model: &ModelState, holds: &[(u64, Mat)], others: &mut Vec<u64>) -> Around {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut shape = |occurrence: u64, to: &Mat| {
+        let component = doc.occurrences.iter().find(|o| o.id == occurrence)?.component;
+        let mut all = softcore::Mesh { verts: Vec::new(), tris: Vec::new() };
+        for mesh in model.bodies.iter().filter(|b| b.component == component).map(ModelBody::mesh) {
+            let first = all.verts.len() as u32;
+            let put = |p: &Vec3| {
+                Vec3::new(
+                    to[0][0] * p.x + to[1][0] * p.y + to[2][0] * p.z + to[3][0],
+                    to[0][1] * p.x + to[1][1] * p.y + to[2][1] * p.z + to[3][1],
+                    to[0][2] * p.x + to[1][2] * p.y + to[2][2] * p.z + to[3][2],
+                )
+            };
+            all.verts.extend(mesh.positions.iter().map(|p| metres(put(p))));
+            all.tris.extend(mesh.triangles.iter().map(|t| t.map(|i| i + first)));
+        }
+        // to the micron: the same part in the same place counts as the same
+        all.verts.iter().for_each(|v| [v.x, v.y, v.z].map(|a| (a * 1e6).round() as i32).hash(&mut h));
+        (occurrence, &all.tris).hash(&mut h);
+        (!all.tris.is_empty()).then_some(all)
+    };
+    let held = holds.iter().map(|(by, on)| if others.contains(by) { shape(*by, &mat_inverse(on)?) } else { None }).collect();
+    others.retain(|id| !holds.iter().any(|(by, _)| by == id));
+    let mut meshes = Vec::new();
+    others.retain(|id| shape(*id, &IDENTITY).map(|m| meshes.push(m)).is_some());
+    Around { holds: held, others: meshes, key: h.finish() }
 }
 
 fn rest(mesh: &Mesh, stuff: SoftStuff, held: Vec<Vec<u32>>) -> Rest {
@@ -362,7 +422,7 @@ fn draw(app: &SolveApp, s: &mut SoftParts, free: bool) {
             let (part, bent) = l.runner.told(|t| (t.part.clone(), t.bent.clone()));
             let (Some(Ok(part)), Some(bent)) = (part, bent) else { continue };
             let lines = l.lines.get_or_insert_with(|| edge_lines(&l.mesh, &part)).clone();
-            let to = places(app, &l.holds);
+            let to = places(app, &l.holds, &[]);
             (&l.body, l.key, bent.serial).hash(&mut h);
             to.iter().for_each(|(q, p)| [q.v.x, q.v.y, q.v.z, q.w, p.x, p.y, p.z].map(f32::to_bits).hash(&mut h));
             now.push((l.body.clone(), l.own.clone(), l.mesh.clone(), part, bent, lines, to));

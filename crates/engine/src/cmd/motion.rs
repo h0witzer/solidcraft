@@ -495,9 +495,12 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
             skip(0, &b.name, NotChecked::NotInComponent);
         }
     }
+    let soft = s.doc.soft_placements();
     for set in &sets {
-        // The member of the set each body belongs to (its innermost occurrence in the set).
-        let member = |path: &Vec<u64>| path.iter().rev().find(|o| set.contains(o)).copied();
+        // The member of the set each body belongs to (its innermost occurrence in the set). A soft
+        // part gives way, so it collides with nothing.
+        let gives = |path: &[u64]| path.last().is_some_and(|o| soft.contains(o));
+        let member = |path: &Vec<u64>| if gives(path) { None } else { path.iter().rev().find(|o| set.contains(o)).copied() };
         let mut tagged = Vec::new();
         let mut names: Vec<&str> = Vec::new();
         for (path, body_name, body) in &bodies {
