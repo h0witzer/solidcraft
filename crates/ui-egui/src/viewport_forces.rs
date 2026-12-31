@@ -23,9 +23,10 @@ use super::{Pos2, Proj, SolveApp, soft_parts};
 
 /// Steps in a picture, a sixtieth of a second.
 const STEPS: usize = 16;
-/// The pointer's pull: N/m (mN/mm), and how fast it takes a part at most, mm/s.
+/// The pointer's pull: N/m (mN/mm), and how far ahead of the part it is felt at most, mm. A hand is only
+/// so strong, and with its drag no part comes after it faster than 3 m/s.
 const HAND: f64 = 1e6;
-const FAST: f64 = 3000.0;
+const AHEAD: f64 = 30.0;
 /// Everything is at rest once nothing got further than this (mm) in this many pictures.
 const REST: (f64, u32) = (0.1, 180);
 
@@ -188,8 +189,6 @@ fn start(app: &mut SolveApp, ctx: &egui::Context) -> Result<Running, String> {
 fn run(mut m: Mechanism, parts: &[Led], told: &(Mutex<Told>, Condvar), ctx: &egui::Context) -> Result<(), String> {
     let lock = || told.0.lock().unwrap_or_else(|e| e.into_inner());
     let frame = Duration::from_micros(16_667);
-    // where the pointer's pull is by now: it takes a part no faster than a hand would
-    let mut hand: Pull = None;
     let (mut picture, mut calm, mut pace) = (0, 0, 1.0);
     // where everything was when it was last seen to move
     let mut was = m.poses();
@@ -212,12 +211,7 @@ fn run(mut m: Mechanism, parts: &[Led], told: &(Mutex<Told>, Condvar), ctx: &egu
         let began = Instant::now();
         let mut still = true;
         for k in 1..=STEPS {
-            hand = pull.map(|(part, point, to)| {
-                let from = hand.filter(|h| h.0 == part && h.1 == point).map_or_else(|| apply_point(&m.at(&m.poses(), part), point), |h| h.2);
-                let way = to - from;
-                (part, point, from + way * (FAST * STEP / way.len().max(1e-9)).min(1.0))
-            });
-            still &= step(&mut m, parts, hand, k == STEPS)?;
+            still &= step(&mut m, parts, pull, k == STEPS)?;
         }
         if still && m.gone(&was) < REST.0 {
             calm += 1;
@@ -342,7 +336,8 @@ fn pulled(m: &Mechanism, guess: &[(Vec3, Quat)], part: u64, point: Vec3, to: Vec
     let [now, then] = [&m.poses()[..], guess].map(|poses| apply_point(&m.at(poses, part), point));
     let slow = HAND * 0.01;
     let stiff = HAND + slow / STEP;
-    let f = (to - then) * HAND - (then - now) * (slow / STEP);
+    let way = to - then;
+    let f = way * (HAND * (AHEAD / way.len().max(1e-9)).min(1.0)) - (then - now) * (slow / STEP);
     let arm = then - guess.get(body)?.0;
     let t = arm.cross(f);
     let mut out = Give { bodies: [Some(body), None], force: [[f.x, f.y, f.z, t.x, t.y, t.z], [0.0; 6]], stiff: [[[[0.0; 6]; 6]; 2]; 2] };
