@@ -87,15 +87,25 @@ struct Heavy {
 impl Heavy {
     /// The moves the forces `f` make.
     fn moves(&self, f: &[Six]) -> Option<Vec<Six>> {
-        let mut out = vec![[0.0; 6]; f.len()];
+        let all = self.moves_all(&f.concat(), 1)?;
+        Some(all.as_chunks().0.to_vec())
+    }
+
+    /// [`Heavy::moves`] for `columns` loads at once: six rows a body, each a number for every load.
+    fn moves_all(&self, f: &[f64], columns: usize) -> Option<Vec<f64>> {
+        let mut out = vec![0.0; f.len()];
         for t in &self.together {
-            let b: Vec<f64> = t.bodies.iter().flat_map(|i| f.get(*i).copied().unwrap_or_default()).collect();
-            if b.iter().all(|v| *v == 0.0) {
+            let rows: Vec<usize> = t.bodies.iter().flat_map(|i| 6 * i..6 * (i + 1)).collect();
+            let own: Vec<&[f64]> = rows.iter().map(|r| f.get(r * columns..(r + 1) * columns)).collect::<Option<_>>()?;
+            // the loads that are on any of them
+            let on: Vec<usize> = (0..columns).filter(|c| own.iter().any(|r| r.get(*c).is_some_and(|v| *v != 0.0))).collect();
+            if on.is_empty() {
                 continue;
             }
-            for (i, d) in t.bodies.iter().zip(t.factor.solve(&b)?.chunks_exact(6)) {
-                if let (Some(o), Ok(d)) = (out.get_mut(*i), d.try_into()) {
-                    *o = d;
+            let loads: Vec<f64> = own.iter().flat_map(|r| on.iter().filter_map(|c| r.get(*c).copied())).collect();
+            for (r, moves) in rows.iter().zip(t.factor.solve_all(&loads, on.len())?.chunks_exact(on.len())) {
+                for (c, d) in on.iter().zip(moves) {
+                    *out.get_mut(r * columns + c)? = *d;
                 }
             }
         }
@@ -333,7 +343,7 @@ impl Live {
             let mut y = self.guess.clone();
             // the equations as they were when last taken, what each one's multiplier does to every body,
             // and the multipliers
-            let mut taken: Option<(Vec<Row>, Vec<Vec<Six>>, PsdFactor)> = None;
+            let mut taken: Option<(Vec<Row>, Vec<f64>, PsdFactor)> = None;
             let mut pushed: Vec<f64> = Vec::new();
             let mut last = f64::INFINITY;
             for round in 0..=ROUNDS {
@@ -366,8 +376,8 @@ impl Live {
                 let off: Vec<f64> = rows.iter().zip(&phi).map(|(r, phi)| phi + away(r)).collect();
                 pushed = factor.solve(&off)?;
                 d = free.to_vec();
-                for (p, way) in pushed.iter().zip(ways) {
-                    d.iter_mut().zip(way).for_each(|(d, w)| more(d, w, -p));
+                for (d, ways) in d.iter_mut().flatten().zip(ways.chunks_exact(rows.len().max(1))) {
+                    *d -= ways.iter().zip(&pushed).map(|(w, p)| w * p).sum::<f64>();
                 }
             }
             if !(last < NEAR) {
@@ -401,25 +411,32 @@ impl Live {
         None
     }
 
-    /// What a multiplier of each equation does to every body, and what all of them do to each other.
-    fn pushes(&self, heavy: &Heavy, rows: Vec<Row>) -> Option<(Vec<Row>, Vec<Vec<Six>>, PsdFactor)> {
-        let n = self.system.bodies.len();
-        let mut ways: Vec<Vec<Six>> = Vec::with_capacity(rows.len());
-        for r in &rows {
-            let mut f = vec![[0.0; 6]; n];
-            r.blocks().for_each(|(i, l, a)| {
-                if let Some(f) = f.get_mut(*i) {
-                    more(f, &six(*l, *a), 1.0);
-                }
-            });
-            ways.push(heavy.moves(&f)?);
+    /// What a multiplier of each equation does to every body (six rows a body, a number for each
+    /// equation), and what all of them do to each other.
+    fn pushes(&self, heavy: &Heavy, rows: Vec<Row>) -> Option<(Vec<Row>, Vec<f64>, PsdFactor)> {
+        let n = rows.len();
+        if n == 0 {
+            return Some((rows, Vec::new(), PsdFactor::new(Sym::zeros(0), RANK_TOL)?));
         }
-        let mut s = Sym::zeros(rows.len());
+        // where equation `r` takes hold of body `i`: the row of each of its six numbers
+        let holds = |r: &Row| -> Vec<(usize, f64)> { r.blocks().flat_map(|(i, l, a)| (6 * i..).zip(six(*l, *a))).collect() };
+        let mut f = vec![0.0; 6 * self.system.bodies.len() * n];
         for (r, row) in rows.iter().enumerate() {
-            for (c, way) in ways.iter().enumerate() {
-                let sum: f64 = row.blocks().filter_map(|(i, l, a)| way.get(*i).map(|w| halves(*w)).map(|(x, t)| l.dot(x) + a.dot(t))).sum();
-                s.set(r, c, s.get(r, c) + 0.5 * sum);
-                s.set(c, r, s.get(c, r) + 0.5 * sum);
+            for (at, v) in holds(row) {
+                *f.get_mut(at * n + r)? += v;
+            }
+        }
+        let ways = heavy.moves_all(&f, n)?;
+        let mut s = Sym::zeros(n);
+        for (r, row) in rows.iter().enumerate() {
+            // both halves are the same
+            let mut sum = vec![0.0; r + 1];
+            for (at, v) in holds(row) {
+                sum.iter_mut().zip(ways.get(at * n..(at + 1) * n)?).for_each(|(s, w)| *s += v * w);
+            }
+            for (c, sum) in sum.into_iter().enumerate() {
+                s.set(r, c, sum);
+                s.set(c, r, sum);
             }
         }
         let factor = PsdFactor::new(s, RANK_TOL)?;

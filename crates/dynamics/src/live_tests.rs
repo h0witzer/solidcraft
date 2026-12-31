@@ -3,6 +3,7 @@
 
 use std::f64::consts::TAU;
 
+use cad_geom::det::DetMath;
 use solidcraft_kernel_api::Vec3;
 
 use crate::*;
@@ -160,7 +161,7 @@ fn a_bar_falls_onto_its_stop_and_is_lifted_off() {
     let limit = 0.5;
     model.stops.push(Stop { at: Coord::new(0, 0), lower: -1.0, upper: limit });
     let mut live = ok(Live::new(&model, STEP));
-    let low = -100.0 * limit.sin();
+    let low = -100.0 * limit.det_sin();
     let mut lowest = 0.0f64;
     for _ in 0..960 {
         ok(live.step(&[]));
@@ -182,7 +183,7 @@ fn a_bar_falls_onto_its_stop_and_is_lifted_off() {
 fn a_closed_loop_swings_as_in_a_study() {
     let bar = |a: Vec3, b: Vec3| {
         let length = a.dist(b);
-        let (mass, turn) = (0.002 * length, -(b.z - a.z).atan2(b.x - a.x));
+        let (mass, turn) = (0.002 * length, -(b.z - a.z).det_atan2(b.x - a.x));
         let i = mass * length * length / 12.0;
         let mut body = Body::at_rest(mass, Vec3::new(i * 0.01, i, i), (a + b) * 0.5);
         body.orientation = Quat::from_axis_angle(Vec3::Y, turn);
@@ -299,7 +300,7 @@ fn an_arm_yanked_about_stays_together() {
             if phase < 640 && phase % 128 == 0 {
                 let (u, v, r) = (any() * TAU, any() * 2.0 - 1.0, 900.0 * any());
                 let c = (1.0 - v * v).sqrt();
-                to = from + Vec3::new(c * u.cos(), c * u.sin(), v) * r;
+                to = from + Vec3::new(c * u.det_cos(), c * u.det_sin(), v) * r;
             }
             let gives: Vec<Give> = (phase < 640).then(|| hand(&live, who, point, to, lead)).into_iter().collect();
             ok(live.step(&gives));
