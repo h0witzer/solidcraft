@@ -61,8 +61,8 @@ scx-cadir-model = "=0.1.0"
 solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
-# soft parts; its own repository for now, crates/softcore when it goes in
-softcore = { path = "../../softcore" }
+# soft parts; its own public repository for now, crates/softcore when it goes in
+softcore = { git = "https://github.com/h0witzer/softcore", rev = "c017bb50b240572cb6ee08b467085d516afbe637" }
 solidcraft-gpu = { path = "crates/gpu" }
 # Without its default `mesh-convert`: only the app roots (and tests) turn it on, so the kernel stub
 # build (`cargo xtask kernel-stub`) can leave it out.
@@ -441,6 +441,11 @@ codegen-units = 16
 # Line tables only: crash reports name file:line in their backtraces (no runtime cost; a larger
 # binary). See docs/crash-reports.md.
 debug = "line-tables-only"
+
+# Soft parts are stepped 960 times a second, all in small functions that have to be inlined: in one
+# unit they are, in `profiling` too, whose incremental build is 2.4 times slower at it otherwise.
+[profile.release.package.softcore]
+codegen-units = 1
 
 # Local performance work: release without its thin LTO, incremental. A rebuild after an edit
 # drops from 1.5-2 minutes to 3-10 seconds (the thin LTO link of the app was most of it), for

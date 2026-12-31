@@ -527,6 +527,8 @@ pub struct TreeState {
     pub section_dialog: Vec<crate::dialogs::SectionDraft>,
     /// What waits for the Capture Position question: a command id, or [`SAVE`].
     pub capture_prompt: Option<String>,
+    /// The Stiffness window of a soft part.
+    pub(crate) stiffness_prompt: Option<crate::browser_prompts::Stiffness>,
     /// The design, undo history and visibility when the button last went down: a drag over the eyes
     /// merges the steps it made into one (`eye_drag_frame`).
     eye_press: Option<(u64, Arc<Document>, crate::undo_merge::GestureStart, solidcraft_engine::Visibility)>,
@@ -2656,6 +2658,7 @@ pub(crate) fn cancel_content_drag(ctx: &egui::Context, session: u64) {
 /// App-owned editor lifecycle; these windows do not depend on any tree being presented.
 pub(crate) fn editors(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser_prompts::capture_prompt(app, ui.ctx());
+    crate::browser_prompts::stiffness_prompt(app, ui.ctx());
     crate::browser_canvas::panel(app, ui.ctx());
     point_clouds::panel(app, ui.ctx());
     crate::sketch_attachment_ui::panel(app, ui.ctx());

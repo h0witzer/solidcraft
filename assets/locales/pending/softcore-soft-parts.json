@@ -2,43 +2,79 @@
   "en": {
     "cmd.soft_set": "Make Soft",
     "cmd.soft_clear": "Make Stiff",
+    "cmd.motion_forces": "Forces",
+    "forces.stopped": "Forces are off: {why}",
     "cmd.soft_list": "List Soft Parts",
     "soft.measuring": "Working out how {name} bends…",
-    "soft.stays_stiff": "{name} stays as modeled: {why}"
+    "soft.stays_stiff": "{name} stays as modeled: {why}",
+    "soft.stiffness": "Stiffness",
+    "soft.stiffness_ask": "Stiffness…",
+    "soft.make_soft_ask": "Make Soft…",
+    "soft.stiffness_guide": "Soft rubber is 1 to 5, hard rubber 10, nylon 2800, steel 205000. The lower it is, the more the part gives."
   },
   "ar": {
     "cmd.soft_set": "جعله لينًا",
     "cmd.soft_clear": "جعله صلبًا",
+    "cmd.motion_forces": "القوى",
+    "forces.stopped": "أُوقفت القوى: {why}",
     "cmd.soft_list": "سرد الأجزاء اللينة",
     "soft.measuring": "يُحسب كيف ينثني {name}…",
-    "soft.stays_stiff": "يبقى {name} كما صُمم: {why}"
+    "soft.stays_stiff": "يبقى {name} كما صُمم: {why}",
+    "soft.stiffness": "الصلابة",
+    "soft.stiffness_ask": "الصلابة…",
+    "soft.make_soft_ask": "جعله لينًا…",
+    "soft.stiffness_guide": "المطاط اللين من 1 إلى 5، والمطاط القاسي 10، والنايلون 2800، والفولاذ 205000. كلما قلّت القيمة زاد انثناء الجزء."
   },
   "he": {
     "cmd.soft_set": "הפוך לגמיש",
     "cmd.soft_clear": "הפוך לקשיח",
+    "cmd.motion_forces": "כוחות",
+    "forces.stopped": "הכוחות כבויים: {why}",
     "cmd.soft_list": "רשימת חלקים גמישים",
     "soft.measuring": "מחשב איך {name} מתכופף…",
-    "soft.stays_stiff": "{name} נשאר כפי שעוצב: {why}"
+    "soft.stays_stiff": "{name} נשאר כפי שעוצב: {why}",
+    "soft.stiffness": "קשיחות",
+    "soft.stiffness_ask": "קשיחות…",
+    "soft.make_soft_ask": "הפוך לגמיש…",
+    "soft.stiffness_guide": "גומי רך הוא 1 עד 5, גומי קשה 10, ניילון 2800, פלדה 205000. ככל שהערך נמוך יותר, החלק נכנע יותר."
   },
   "ja": {
     "cmd.soft_set": "軟らかくする",
     "cmd.soft_clear": "硬くする",
+    "cmd.motion_forces": "力",
+    "forces.stopped": "力をオフにしました: {why}",
     "cmd.soft_list": "軟らかい部品の一覧",
     "soft.measuring": "{name} の曲がり方を計算中…",
-    "soft.stays_stiff": "{name} はモデルのままです: {why}"
+    "soft.stays_stiff": "{name} はモデルのままです: {why}",
+    "soft.stiffness": "剛性",
+    "soft.stiffness_ask": "剛性…",
+    "soft.make_soft_ask": "軟らかくする…",
+    "soft.stiffness_guide": "軟らかいゴムは 1～5、硬いゴムは 10、ナイロンは 2800、鋼は 205000。値が小さいほど部品はよくたわみます。"
   },
   "vi": {
     "cmd.soft_set": "Làm mềm",
     "cmd.soft_clear": "Làm cứng",
+    "cmd.motion_forces": "Lực",
+    "forces.stopped": "Đã tắt lực: {why}",
     "cmd.soft_list": "Liệt kê các chi tiết mềm",
     "soft.measuring": "Đang tính {name} uốn thế nào…",
-    "soft.stays_stiff": "{name} giữ nguyên như mô hình: {why}"
+    "soft.stays_stiff": "{name} giữ nguyên như mô hình: {why}",
+    "soft.stiffness": "Độ cứng",
+    "soft.stiffness_ask": "Độ cứng…",
+    "soft.make_soft_ask": "Làm mềm…",
+    "soft.stiffness_guide": "Cao su mềm từ 1 đến 5, cao su cứng 10, nylon 2800, thép 205000. Giá trị càng thấp, chi tiết càng dễ biến dạng."
   },
   "zh": {
     "cmd.soft_set": "设为柔性",
     "cmd.soft_clear": "设为刚性",
+    "cmd.motion_forces": "力",
+    "forces.stopped": "力已关闭: {why}",
     "cmd.soft_list": "列出柔性零件",
     "soft.measuring": "正在计算 {name} 如何弯曲…",
-    "soft.stays_stiff": "{name} 保持建模时的形状：{why}"
+    "soft.stays_stiff": "{name} 保持建模时的形状：{why}",
+    "soft.stiffness": "刚度",
+    "soft.stiffness_ask": "刚度…",
+    "soft.make_soft_ask": "设为柔性…",
+    "soft.stiffness_guide": "软橡胶为 1 到 5，硬橡胶为 10，尼龙为 2800，钢为 205000。数值越低，零件越容易变形。"
   }
 }

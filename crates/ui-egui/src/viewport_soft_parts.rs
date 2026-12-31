@@ -17,13 +17,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cad_values::Vec3;
-use softcore::part::{Cannot, Place, Soft, Straight, Stuff};
+use softcore::part::{Cannot, Place, STEP, Soft, Straight, Stuff};
 use softcore::{Quat, Solid, V3};
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, SoftHold, SoftStuff, SoftTurns, mat_inverse, mat_mul};
 use solidcraft_engine::geom::{Aabb3, Mesh};
 use solidcraft_viewport::vec::Vec3Ops;
 
-use super::{GpuScene, Pos2, Proj, SolveApp, c4, look_color};
+use super::forces::{Lead, Order};
+use super::{GpuScene, Pos2, Proj, SolveApp, c4, forces, look_color};
 use crate::gpu::{BlockBuilder, BlockBytes, MovingLayer, PaletteIndex, SceneBlock, SceneSlot};
 
 /// The cubes a part is measured with: some ten seconds for a coil spring, within a sixth of its
@@ -71,6 +72,8 @@ struct Told {
     to: Vec<Place>,
     hand: Hand,
     ended: bool,
+    /// Forces are on: the mechanism's thread leads this one from here on.
+    lead: Option<Lead>,
     part: Option<Result<Arc<Straight>, Cannot>>,
     bent: Option<Arc<Bent>>,
 }
@@ -126,14 +129,31 @@ fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar
     let solid = |m: &softcore::Mesh| Arc::new(Solid::new(m));
     let holds: Vec<_> = around.holds.iter().map(|m| m.as_ref().map(solid)).collect();
     let mut soft = Soft::among(part, first, &holds, &around.others.iter().map(solid).collect::<Vec<_>>());
-    let (mut serial, mut last, mut shown) = (0, Instant::now(), false);
+    let (mut last, mut shown) = (Instant::now(), false);
+    let mut serial = 0;
+    let mut show = |soft: &Soft| {
+        let (mut verts, mut normals) = (Vec::new(), Vec::new());
+        soft.shape(&mut verts, &mut normals);
+        serial += 1;
+        let mut bounds = Aabb3::EMPTY;
+        verts.iter().for_each(|v| bounds.add(millimeters(v)));
+        lock().bent = Some(Arc::new(Bent { verts, normals, at: soft.holds(), bounds, serial, mesh: OnceLock::new() }));
+        ctx.request_repaint();
+    };
     loop {
-        let (to, hand, ended) = {
-            let t = lock();
-            (t.to.clone(), t.hand, t.ended)
+        let (to, hand, ended, lead) = {
+            let mut t = lock();
+            // it is led from where its joints have it, not on its way there
+            let lead = if shown && !soft.behind(&t.to) { t.lead.take() } else { None };
+            (t.to.clone(), t.hand, t.ended, lead)
         };
         if ended {
             return;
+        }
+        if let Some(lead) = lead {
+            led(&mut soft, &lead, || lock().hand, &mut show);
+            last = Instant::now();
+            continue;
         }
         let start = Instant::now();
         let gone = start.duration_since(last).as_secs_f32().clamp(1.0 / 120.0, 1.0 / 30.0);
@@ -147,20 +167,34 @@ fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar
         }
         if moves || !shown {
             shown = true;
-            let (mut verts, mut normals) = (Vec::new(), Vec::new());
-            soft.shape(&mut verts, &mut normals);
-            serial += 1;
-            let mut bounds = Aabb3::EMPTY;
-            verts.iter().for_each(|v| bounds.add(millimeters(v)));
-            lock().bent = Some(Arc::new(Bent { verts, normals, at: soft.holds(), bounds, serial, mesh: OnceLock::new() }));
-            ctx.request_repaint();
+            show(&soft);
             if let Some(rest) = Duration::from_millis(8).checked_sub(start.elapsed()) {
                 std::thread::sleep(rest);
             }
         } else {
             let t = lock();
-            let _unused = told.1.wait_while(t, |t| t.to == to && t.hand == hand && !t.ended);
+            let _unused = told.1.wait_while(t, |t| t.to == to && t.hand == hand && !t.ended && t.lead.is_none());
             last = Instant::now().checked_sub(Duration::from_millis(16)).unwrap_or(last);
+        }
+    }
+}
+
+/// Forces on: the part goes step by step with the mechanism that holds it, until that ends.
+fn led(soft: &mut Soft, lead: &Lead, hand: impl Fn() -> Hand, show: &mut impl FnMut(&Soft)) {
+    while let Ok(order) = lead.orders.recv() {
+        match order {
+            Order::Lean(to) => {
+                soft.pull(hand());
+                if lead.answers.send((soft.lean(&to, STEP), soft.calm())).is_err() {
+                    return;
+                }
+            }
+            Order::Follow(to, shown) => {
+                soft.follow(&to, STEP);
+                if shown {
+                    show(soft);
+                }
+            }
         }
     }
 }
@@ -221,8 +255,13 @@ const REACH: f32 = 6.0;
 
 /// Take hold of the soft part under `p`, or right beside it and not behind what is there: it bends
 /// after the pointer and swings back once let go. The joints and the design stay as they are, for a
-/// soft part moves nothing. False where no soft part is drawn there.
+/// soft part moves nothing until forces are on; then the stiff parts are pulled in the same way.
+/// False where there is no such part.
 pub(crate) fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    start_soft(app, proj, p) || forces::start_pull(app, proj, p)
+}
+
+fn start_soft(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     if app.viewport.soft_parts.drawn.is_empty() || !crate::drag_scope::moves_parts(app) {
         return false;
     }
@@ -249,30 +288,52 @@ pub(crate) fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     true
 }
 
-/// Whether the pointer has hold of a soft part.
+/// Whether the pointer has hold of a soft part, or of a stiff one with forces on.
 pub(crate) fn pulling(app: &SolveApp) -> bool {
-    app.viewport.soft_parts.pulled.is_some()
+    app.viewport.soft_parts.pulled.is_some() || forces::pulling(app)
 }
 
 /// The pointer is at `p`: the part it has hold of comes after it.
 pub(crate) fn pull_to(app: &SolveApp, proj: &Proj, p: Pos2) {
+    forces::pull_to(app, proj, p);
     let s = &app.viewport.soft_parts;
     let Some((h, l)) = s.pulled.and_then(|h| Some((h, s.live.get(&h.occurrence)?))) else { return };
     let (o, way) = proj.ray(p);
     let to = o + way * ((h.at - o).dot(h.normal) / way.dot(h.normal));
     if to.is_finite() {
         l.runner.pull(Some((h.vertex, meters(to + h.off))));
+        forces::stir(app);
     }
 }
 
-/// Let go of the soft part the pointer has hold of. False when there is none.
+/// Let go of the part the pointer has hold of. False when there is none.
 pub(crate) fn let_go(app: &mut SolveApp) -> bool {
     let s = &mut app.viewport.soft_parts;
-    let Some(h) = s.pulled.take() else { return false };
+    let Some(h) = s.pulled.take() else { return forces::let_go(app) };
     if let Some(l) = s.live.get(&h.occurrence) {
         l.runner.pull(None);
     }
+    forces::stir(app);
     true
+}
+
+/// Whether the soft parts of the design shown are all found and measured, so that they can be led.
+pub(super) fn measured(app: &SolveApp) -> bool {
+    let (s, now) = (&app.viewport.soft_parts, &app.session);
+    let found = s.of.as_ref().is_some_and(|(d, m)| Arc::ptr_eq(d, &now.doc) && Arc::ptr_eq(m, &now.model.state()));
+    (found && measuring(app).is_none()) || now.doc.components.iter().all(|c| c.bends().is_none())
+}
+
+/// Forces are on: each soft part's thread is led from here on, by what `by` makes of its holds and the
+/// other parts it touches. One that stays as modeled does nothing.
+pub(super) fn led_by(app: &SolveApp, mut by: impl FnMut(&[SoftHold], &[u64]) -> Lead) {
+    for l in app.viewport.soft_parts.live.values() {
+        if l.runner.told(|t| matches!(t.part, Some(Ok(_)))) {
+            let lead = by(&l.holds, &l.others);
+            l.runner.told(|t| t.lead = Some(lead));
+            l.runner.told.1.notify_all();
+        }
+    }
 }
 
 /// Body `name` is drawn bent, not from the model scene.
@@ -332,7 +393,7 @@ pub(crate) fn layer(app: &SolveApp) -> Option<MovingLayer> {
 /// them, and the scene of them bent. `free`: the renderer's one moving layer is not taken.
 pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
     let mut s = std::mem::take(&mut app.viewport.soft_parts);
-    let any = app.session.doc.components.iter().any(|c| c.soft.is_some());
+    let any = app.session.doc.components.iter().any(|c| c.bends().is_some());
     if any && app.viewport.gpu.is_some() {
         find(app, ctx, &mut s);
         for l in s.live.values() {
@@ -353,7 +414,7 @@ pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
 
 /// Where a placement is in the frame shown: a preview's, else a drag's or a study's, over the
 /// moves not captured, over the design.
-fn shown_at(app: &SolveApp, occurrence: u64) -> Mat {
+pub(super) fn shown_at(app: &SolveApp, occurrence: u64) -> Mat {
     let s = &app.session;
     let still = BTreeMap::new();
     let (doc, dragged, pending) = app.preview.posed().map_or_else(|| (&*s.doc, s.drag_moves(), &s.pending_moves), |posed| (posed, &still, &still));
@@ -374,7 +435,7 @@ fn places(app: &SolveApp, holds: &[SoftHold], others: &[u64]) -> Vec<Place> {
 }
 
 /// A placement (mm) as Softcore takes it (m).
-fn place(m: &Mat) -> Place {
+pub(super) fn place(m: &Mat) -> Place {
     let r = |row: usize, col: usize| m[col][row];
     // the largest of the four parts first, so nothing is divided by a small one
     let four =

@@ -225,8 +225,8 @@ pub const SECTIONS: &[Section] = &[
     Section {
         tab: "ASSEMBLE",
         panel: "MOTION",
-        promoted: 4,
-        ids: &["joint.drive", "joint.motion_link", "motion.study", "motion.trace", "explode.create"],
+        promoted: 5,
+        ids: &["joint.drive", "motion.forces", "joint.motion_link", "motion.study", "motion.trace", "explode.create"],
     },
     Section {
         tab: "ASSEMBLE",

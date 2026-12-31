@@ -33,7 +33,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("component")
         .contract(&CLEAR_CONTRACT)
         .output(output_schema_for::<SoftClearResult>)
-        .params("component: id or name → component. The part is stiff again and all its joints hold it"),
+        .params(
+            "component: id or name → component. The part is stiff again and all its joints hold it. It keeps its stiffness and the joint \
+                 that places it for the next soft.set",
+        ),
     CommandSpec::new("soft.list", "List Soft Parts", crate::checked!("soft.list", list))
         .icon("list")
         .noundo()
@@ -59,7 +62,7 @@ fn part(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
 fn info(s: &Session, id: u64) -> Option<SoftPartInfo> {
     let doc = &s.doc;
     let c = doc.components.iter().find(|c| c.id == id)?;
-    let soft = c.soft?;
+    let soft = c.bends()?;
     let stuff = s.model.state().bodies.iter().find(|b| b.component == id).and_then(|b| doc.soft_stuff(id, b.definition_name()));
     let placements = doc.soft_occurrences().into_iter().filter_map(|(occurrence, joints)| {
         let o = doc.occurrences.iter().find(|o| o.id == occurrence && o.component == id)?;
@@ -102,10 +105,11 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         soft.placed_by = Some(found.ok_or_else(|| bad(cmd, format!("no joint `{called}` on this component")))?.id);
     }
     let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
-    c.soft = Some(soft);
+    c.soft = Some(SoftPart { stiff: false, ..soft });
     let part = info(s, id).ok_or_else(|| bad(cmd, format!("no component `{id}`")))?;
     if part.stiffness.is_none() {
-        return Err(bad(cmd, "its material has no stiffness: give `stiffness` in MPa, or a material that has one"));
+        let name = &part.name;
+        return Err(bad(cmd, format!("nothing says how stiff `{name}` is, nor does its material: give `stiffness` in MPa (soft rubber 1 to 5)")));
     }
     reply(cmd, SoftSetResult { part, param_warnings: Vec::new() })
 }
@@ -114,13 +118,16 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "soft.clear";
     let id = part(s, p, cmd)?;
     let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
-    if c.soft.take().is_none() {
-        return Err(bad(cmd, format!("`{}` is not soft", c.name)));
-    }
+    let Some(soft) = c.bends() else { return Err(bad(cmd, format!("`{}` is not soft", c.name))) };
+    c.soft = (soft != SoftPart::default()).then_some(SoftPart { stiff: true, ..soft });
     reply(cmd, SoftClearResult { component: id, param_warnings: Vec::new() })
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
-    let parts = s.doc.components.iter().filter(|c| c.soft.is_some()).filter_map(|c| info(s, c.id)).collect();
+    let parts = s.doc.components.iter().filter_map(|c| info(s, c.id)).collect();
     reply("soft.list", SoftListResult { parts, param_warnings: Vec::new() })
 }
+
+#[cfg(test)]
+#[path = "soft_tests.rs"]
+mod tests;

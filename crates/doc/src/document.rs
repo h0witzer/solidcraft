@@ -6109,8 +6109,8 @@ pub struct Component {
     /// Mass values that replace those worked out from its bodies, for robot exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_override: Option<PhysicalOverride>,
-    /// The part bends: its joints hold it at the faces they name and it is drawn bent between
-    /// them. Its body stays as modeled.
+    /// The part bends, unless it is kept stiff ([`Component::bends`]): its joints hold it at the
+    /// faces they name and it is drawn bent between them. Its body stays as modeled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soft: Option<SoftPart>,
 }
@@ -6127,6 +6127,10 @@ pub struct SoftPart {
     /// first joint made on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_by: Option<u64>,
+    /// Made stiff again: it counts as any stiff part, and the rest is what it bends as when it is
+    /// next made soft.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stiff: bool,
 }
 
 impl SoftPart {

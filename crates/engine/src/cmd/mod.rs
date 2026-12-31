@@ -407,7 +407,7 @@ pub mod mode;
 mod model_select;
 mod model_selection;
 pub(crate) mod motion;
-mod motion_simulate;
+pub mod motion_simulate;
 pub mod motion_warm;
 pub(crate) mod named_picks;
 mod named_selection;
@@ -1147,6 +1147,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
+    v.extend(motion_simulate::forces::COMMANDS.iter());
     v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());

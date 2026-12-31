@@ -77,6 +77,8 @@ mod navigator_controls;
 #[path = "viewport_drag_layer.rs"]
 mod drag_layer;
 
+#[path = "viewport_forces.rs"]
+pub(crate) mod forces;
 #[path = "viewport_joint_motions.rs"]
 pub(crate) mod joint_motions;
 #[path = "viewport_soft_parts.rs"]
@@ -736,6 +738,8 @@ pub struct ViewportState {
     pub(crate) joint_motions: Option<joint_motions::DragMotions>,
     /// The soft parts drawn bent.
     pub(crate) soft_parts: soft_parts::SoftParts,
+    /// The mechanism that runs while forces are on.
+    pub(crate) mechanics: forces::Mechanics,
     /// A free part being dragged to a new place (#2804).
     pub(crate) occurrence_drag: Option<crate::occurrence_drag::Drag>,
     /// A free part pressed with the right button, turning once the pointer moves.
@@ -14311,6 +14315,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::canvas::set_arrow_scale(ui.ctx(), app.preferences.drag_arrow_scale);
     // Before anything reads the world shown: a joint drag drawn by moving its bodies shows the one
     // it began on. A component's Move triad draws no layer of its own meanwhile.
+    forces::follow(app, ui.ctx());
     joint_motions::follow(app);
     let layered = if joint_motions::world(app).is_some() {
         app.viewport.drag = None;

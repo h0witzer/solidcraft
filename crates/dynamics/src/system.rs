@@ -40,9 +40,12 @@ use crate::model::{Coord, Force, JointKind, MAX_MAGNITUDE, MAX_PROJECTION_ITERAT
 use crate::{BodyState, DynamicsError, Energy, JointResult, Result};
 
 mod endstops;
+mod live;
 
 pub(crate) use endstops::StopPush;
 use endstops::{STOP_STRIDE, StopConst};
+pub use live::Give;
+pub use live::Live;
 
 /// Numbers per body in the flat state: x (3), q (4), v (3), ω (3).
 pub(crate) const STRIDE: usize = 13;
@@ -478,9 +481,9 @@ impl System {
         MarkerWorld { body: m.body, r, p: k.x + r, pdot: k.v + k.w.cross(r), axes, w: k.w }
     }
 
-    /// The constraint equations at time `t`: every joint's in joint order, then one per drive
-    /// (`value − f(t) = 0`), then one per link (`follower − ratio·driver − offset = 0`).
-    fn rows(&self, kin: &[Kin], t: f64, y: &[f64]) -> Vec<Row> {
+    /// The constraint equations at time `t` but the stops': every joint's in joint order, then one
+    /// per drive (`value − f(t) = 0`), then one per link (`follower − ratio·driver − offset = 0`).
+    fn lasting_rows(&self, kin: &[Kin], t: f64, y: &[f64]) -> Vec<Row> {
         let mut rows = Vec::new();
         for j in &self.joints {
             let a = Self::marker_world(kin, &j.a);
@@ -524,6 +527,12 @@ impl System {
                 rate_target: 0.0,
             });
         }
+        rows
+    }
+
+    /// The constraint equations at time `t`: [`System::lasting_rows`], then the stops'.
+    fn rows(&self, kin: &[Kin], t: f64, y: &[f64]) -> Vec<Row> {
+        let mut rows = self.lasting_rows(kin, t, y);
         // A stop holds its value at the limit it went beyond, outside the band its flag and its
         // one-sided velocity row match within.
         for &(i, lo, hi) in &self.stops {
@@ -902,6 +911,17 @@ impl System {
         e
     }
 
+    /// Every joint angle with its whole turns: (joint, value, radians).
+    fn turned(&self, kin: &[Kin], y: &[f64]) -> Vec<(usize, usize, f64)> {
+        let angles = self.coords.iter().enumerate().filter(|(_, c)| c.kind == CoordKind::Angle);
+        angles
+            .filter_map(|(i, c)| {
+                let dof = value_dof(self.joints.get(c.joint)?.kind, c.kind)?;
+                Some((c.joint, dof, self.coord_row(kin, y, i).phi))
+            })
+            .collect()
+    }
+
     /// Each joint's values, rates and reaction (on `b`'s side, at its frame's origin, world),
     /// from the multipliers `acc` found at `y`.
     pub(crate) fn joint_results(&self, y: &[f64], acc: &Accel) -> Vec<JointResult> {
@@ -939,14 +959,9 @@ impl System {
             out.push(JointResult { values, rates, force, torque, at_stop });
         }
         // Track accepted steps because output intervals can span several whole turns.
-        for (i, c) in self.coords.iter().enumerate().filter(|(_, c)| c.kind == CoordKind::Angle) {
-            let dof = match self.joints.get(c.joint).map(|j| j.kind) {
-                Some(JointKind::Revolute | JointKind::Cylindrical) => 0,
-                Some(JointKind::Planar) => 2,
-                _ => continue,
-            };
-            if let Some(value) = out.get_mut(c.joint).and_then(|j| j.values.get_mut(dof)) {
-                *value = self.coord_row(&kin, y, i).phi;
+        for (joint, dof, turned) in self.turned(&kin, y) {
+            if let Some(value) = out.get_mut(joint).and_then(|j| j.values.get_mut(dof)) {
+                *value = turned;
             }
         }
         // Say which values sit at a stop.

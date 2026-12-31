@@ -141,17 +141,30 @@ fn arr(v: [f64; 3]) -> Vec3 {
     Vec3::new(v[0], v[1], v[2])
 }
 
-/// The design (pending moves applied) as a dynamics model with the given gravity (mm/s²).
-pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
+/// The design's assembly with pending moves applied.
+fn placed_design(s: &Session) -> solidcraft_doc::Document {
     let mut doc = s.doc.active_assembly().into_owned();
     for occurrence in &mut doc.occurrences {
         if let Some(transform) = s.pending_moves.get(&occurrence.id) {
             occurrence.transform = *transform;
         }
     }
+    doc
+}
+
+/// The design (pending moves applied) as a dynamics model with the given gravity (mm/s²).
+pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
+    model_from(s, &placed_design(s), gravity, None)
+}
+
+/// [`model_of`] for the assembly `doc`. With `ties`, what holds each part that gives way: then what
+/// neither joints nor those tie to something fixed stays where it is.
+fn model_from(s: &Session, doc: &solidcraft_doc::Document, gravity: Vec3, ties: Option<&[Vec<u64>]>) -> Result<(Model, Mapping)> {
     let state = s.model.state();
-    let mass = assembly(&doc, &state, false)?;
+    let mass = assembly(doc, &state, false)?;
     let group_of: BTreeMap<u64, usize> = mass.occurrences.iter().map(|o| (o.occurrence, o.group)).collect();
+    let fixed = mass.groups.iter().filter(|g| g.fixed).map(|g| g.group).collect();
+    let stays = ties.map(|ties| forces::adrift(doc, fixed, &group_of, ties)).unwrap_or_default();
     let mut model = Model { gravity, ..Model::default() };
     let mut map = Mapping {
         bodies: BTreeMap::new(),
@@ -167,7 +180,7 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         limits: BTreeMap::new(),
     };
     for g in &mass.groups {
-        if g.fixed {
+        if g.fixed || stays.contains(&g.group) {
             continue;
         }
         let names = || g.occurrences.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(", ");
@@ -248,12 +261,12 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
             }
         };
         let resolve = |o: &joints::JointOrigin| {
-            joints::resolve_origin(&doc, &state, o).map_err(|e| bad(CMD, format!("joint `{}`: its origin is lost ({e})", j.name)))
+            joints::resolve_origin(doc, &state, o).map_err(|e| bad(CMD, format!("joint `{}`: its origin is lost ({e})", j.name)))
         };
         let (fa, fb) = (resolve(&j.a)?, resolve(&j.b)?);
-        let wa = mat_mul(&joints::occurrence_world(&doc, j.a.occurrence), &j.offset_frame_a(fa));
+        let wa = mat_mul(&joints::occurrence_world(doc, j.a.occurrence), &j.offset_frame_a(fa));
         let unmate = mat_inverse(&joints::flip_of(j)).ok_or_else(|| bad(CMD, format!("joint `{}`: its offset can't be undone", j.name)))?;
-        let wb = mat_mul(&mat_mul(&joints::occurrence_world(&doc, j.b.occurrence), &fb), &unmate);
+        let wb = mat_mul(&mat_mul(&joints::occurrence_world(doc, j.b.occurrence), &fb), &unmate);
         simulated.insert(j.id, model.joints.len());
         model.joints.push(dyn_::Joint { kind, a: marker(ga, &wa), b: marker(gb, &wb) });
         map.joints.push((j.id, j.kind));
@@ -508,6 +521,9 @@ fn sample(
     })
 }
 
+#[path = "motion_forces.rs"]
+pub mod forces;
+
 #[path = "motion_simulate_inputs.rs"]
 mod inputs;
 
@@ -523,6 +539,10 @@ mod limits_tests;
 #[path = "motion_load_case.rs"]
 pub(crate) mod load_case;
 
+#[cfg(test)]
+#[path = "motion_forces_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod forces_tests;
 #[cfg(test)]
 #[path = "motion_simulate_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

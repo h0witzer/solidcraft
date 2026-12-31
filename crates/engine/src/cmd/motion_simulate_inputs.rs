@@ -294,6 +294,32 @@ fn joint_damping(map: &Mapping, model: &mut Model, warnings: &mut Vec<String>) {
     }
 }
 
+/// Puts what `joint.dynamics` keeps of every joint in `model`: its damping, as a run with
+/// `use_joint_dynamics` has it, and its position drive as a spring to the drive's target. Returns
+/// what of it is left out.
+pub(super) fn dynamics(map: &Mapping, model: &mut Model) -> Vec<String> {
+    let mut warnings = Vec::new();
+    joint_damping(map, model, &mut warnings);
+    for (slot, (id, kind)) in map.joints.iter().enumerate() {
+        for (index, d) in map.dynamics.get(id).into_iter().flatten().enumerate() {
+            let Some(d) = (*d).map(|d| d.sane()) else { continue };
+            let (Some(drive), Ok(t)) = (d.drive, value_target(slot, *id, *kind, index)) else { continue };
+            if d.effort.is_some() {
+                warnings.push(format!("joint `{}` value {index}: its drive runs without its effort limit", name_of(map, *id)));
+            }
+            // N·m to mN·mm and rad; N/m is mN/mm already, m to mm.
+            let (turned, long) = if t.angle { (TORQUE_TO_SOLVER, 1.0) } else { (1.0, 1e3) };
+            model.forces.push(Force::JointSpring {
+                at: Coord::new(t.slot, t.index),
+                stiffness: drive.stiffness * turned,
+                damping: drive.damping * turned,
+                rest: drive.target * long,
+            });
+        }
+    }
+    warnings
+}
+
 /// Puts the drives, forces and joint dynamics `params` asks for in `model`.
 pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duration: f64, model: &mut Model) -> Result<Inputs> {
     let mut warnings = Vec::new();

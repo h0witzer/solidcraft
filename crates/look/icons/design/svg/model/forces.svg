@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Forces</title>
+  <path d="M17.97 35.4L32 43.5L32 59.7L17.97 51.6Z" fill="#b8c3cf"/>
+  <path d="M32 43.5L46.03 35.4L46.03 51.6L32 59.7Z" fill="#8e9faf"/>
+  <path d="M17.97 35.4L32 27.3L46.03 35.4L32 43.5Z" fill="#e2e8ef"/>
+  <path d="M17.97 35.4L32 27.3L46.03 35.4L46.03 51.6L32 59.7L17.97 51.6Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M17.97 35.4L32 43.5L46.03 35.4M32 43.5L32 59.7" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M19 5L45 5" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 5L32 7.5L42.5 11L21.5 18L42.5 25L32 28.5L32 35.4" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

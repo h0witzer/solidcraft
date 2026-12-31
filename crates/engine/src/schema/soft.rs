@@ -23,7 +23,8 @@ pub struct SoftSetParams {
     pub placed_by: Option<IdOrName>,
 }
 
-/// Make a soft component stiff again. One undo step.
+/// Make a soft component stiff again. It keeps its stiffness and the joint that places it, for when
+/// it is next made soft. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SoftClearParams {

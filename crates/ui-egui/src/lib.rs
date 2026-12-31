@@ -4330,7 +4330,7 @@ impl SolveApp {
             }
             return;
         }
-        if id == "inspect.colored_components" || id == "inspect.surface_types" {
+        if id == "inspect.colored_components" || id == "inspect.surface_types" || id == "motion.forces" {
             drop(self.run(id, serde_json::json!({})));
             return;
         }

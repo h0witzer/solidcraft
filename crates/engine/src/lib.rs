@@ -148,6 +148,7 @@ pub use edit_start::SketchDomain;
 pub use edit_start::SketchFinishEvent;
 pub use solidcraft_doc as doc;
 pub use solidcraft_doc::Visibility;
+pub use solidcraft_dynamics as dynamics;
 pub use solidcraft_geom as geom;
 pub use solidcraft_geom::note;
 pub use solidcraft_io as io;
@@ -2204,6 +2205,8 @@ pub struct Session {
     pub drag_preview: Option<DragPreview>,
     /// The steps `motion.play` previews are shown over: see [`PlayPreview`].
     pub play_preview: Option<PlayPreview>,
+    /// Forces are on (`motion.forces`): where the running mechanism is now.
+    pub forces: Option<cmd::motion_simulate::forces::Forces>,
     /// Stops the work computing off the window thread for this design, shared with its copies.
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
@@ -3625,6 +3628,7 @@ impl Session {
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
+            forces: None,
             world_cache: Default::default(),
             weld_beads: Default::default(),
             overhang_plate: Default::default(),
@@ -8481,6 +8485,7 @@ impl Session {
             kept_sketches: self.kept_sketches.clone(),
             drag_preview: None,
             play_preview: None,
+            forces: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             weld_beads: self.weld_beads.clone(),
             overhang_plate: Default::default(),
@@ -8795,6 +8800,7 @@ impl Session {
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
+            forces: None,
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,

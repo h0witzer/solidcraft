@@ -766,3 +766,33 @@ fn device_buttons_run_no_command_behind_a_question_card() {
     press(&mut h, 0b01);
     assert_eq!(h.app.session.undo.len(), undo - 1, "with the card gone the button works");
 }
+
+/// A part made stiff is soft again at once, with the stiffness it had. One that nothing says the
+/// stiffness of asks for it first, and Cancel leaves it stiff.
+#[test]
+fn make_soft_asks_for_a_stiffness_only_when_there_is_none() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Boot"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let boot = h.app.session.doc.components.iter().find(|c| c.name == "Boot").unwrap().id;
+    let rows = |h: &Harness| crate::browser_prompts::soft_rows(&h.app, boot).into_iter().map(|row| (row.id, row.label)).collect::<Vec<_>>();
+    let pick = |h: &mut Harness, label: &str| {
+        let row = crate::browser_prompts::soft_rows(&h.app, boot).into_iter().find(|row| row.label == label);
+        crate::context_menu::run_item(&mut h.app, &row.unwrap_or_else(|| panic!("no {label}")), egui::Pos2::ZERO);
+    };
+    let bends = |h: &Harness| h.app.session.doc.components.iter().find(|c| c.id == boot).and_then(|c| c.bends()?.stiffness);
+    pick(&mut h, "Make Soft…");
+    card_is_drawn(&mut h);
+    press(&mut h, "Cancel");
+    assert!(h.app.tree.stiffness_prompt.is_none() && bends(&h).is_none());
+    pick(&mut h, "Make Soft…");
+    press(&mut h, "OK");
+    assert_eq!((h.app.tree.stiffness_prompt, bends(&h)), (None, Some(3.0)));
+    pick(&mut h, "Make Stiff");
+    assert_eq!((bends(&h), rows(&h)), (None, vec![("soft.set".into(), "Make Soft".into())]));
+    pick(&mut h, "Make Soft");
+    assert_eq!((h.app.tree.stiffness_prompt, bends(&h)), (None, Some(3.0)), "nothing is asked");
+    let labels: Vec<String> = rows(&h).into_iter().map(|(_, label)| label).collect();
+    assert_eq!(labels, ["Make Stiff", "Stiffness…"]);
+}

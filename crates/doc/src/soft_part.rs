@@ -8,7 +8,7 @@ use solidcraft_geom::prelude::*;
 use crate::assembly::{Mat, apply_point, apply_vector, mat_mul};
 use crate::joints::Joint;
 use crate::physical_material::{Elasticity, PropertyData};
-use crate::{Document, SoftPart};
+use crate::{Component, Document, SoftPart};
 
 /// What a soft part bends as: Young's modulus (Pa), Poisson's ratio and density (kg/m³).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,11 +107,18 @@ fn poisson(young: f64) -> f64 {
     if young < 1e8 { 0.45 } else { 0.3 }
 }
 
+impl Component {
+    /// How the part bends. None for a stiff one, also one that was soft before.
+    pub fn bends(&self) -> Option<SoftPart> {
+        self.soft.filter(|soft| !soft.stiff)
+    }
+}
+
 impl Document {
     /// The placements of soft parts, each with the joints that hold it: first the one that places
     /// it, then the others, which only pull on it.
     pub fn soft_occurrences(&self) -> Vec<(u64, Vec<u64>)> {
-        let soft: BTreeMap<u64, SoftPart> = self.components.iter().filter_map(|c| Some((c.id, c.soft?))).collect();
+        let soft: BTreeMap<u64, SoftPart> = self.components.iter().filter_map(|c| Some((c.id, c.bends()?))).collect();
         if soft.is_empty() {
             return Vec::new();
         }
@@ -129,7 +136,7 @@ impl Document {
 
     /// The placements of soft parts. A contact set stops no joint at them: they give way.
     pub fn soft_placements(&self) -> BTreeSet<u64> {
-        let soft: BTreeSet<u64> = self.components.iter().filter(|c| c.soft.is_some()).map(|c| c.id).collect();
+        let soft: BTreeSet<u64> = self.components.iter().filter(|c| c.bends().is_some()).map(|c| c.id).collect();
         self.occurrences.iter().filter(|o| soft.contains(&o.component)).map(|o| o.id).collect()
     }
 
@@ -177,10 +184,10 @@ impl Document {
         self.soft_occurrences().into_iter().flat_map(|(_, joints)| joints.into_iter().skip(1)).collect()
     }
 
-    /// What soft `component`, whose body is `body`, bends as: its own stiffness, else its
-    /// material's. None when neither has one.
+    /// What `component`, whose body is `body`, bends as when it is soft: its own stiffness, else
+    /// its material's. None when neither has one.
     pub fn soft_stuff(&self, component: u64, body: &str) -> Option<SoftStuff> {
-        let own = self.components.iter().find(|c| c.id == component)?.soft?.stiffness.map(|mpa| mpa * 1e6);
+        let own = self.components.iter().find(|c| c.id == component)?.soft.and_then(|soft| soft.stiffness).map(|mpa| mpa * 1e6);
         let density = self.density(body) * 1000.0;
         let material = self.body_material(body);
         let card = self.user_material(&material).and_then(|m| m.physical_card.as_ref()).and_then(|card| {

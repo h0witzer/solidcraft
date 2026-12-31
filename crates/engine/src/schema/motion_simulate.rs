@@ -338,6 +338,34 @@ pub struct SimulationSample {
     pub drives: Vec<DriveSample>,
 }
 
+/// Turn forces on or off: on, the assembly runs by itself in the window under its weight, its soft
+/// parts and its joints' dampers; off, everything is where the design has it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ForcesParams {
+    /// Default: the other of what it is.
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+/// What `motion.forces` returns.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ForcesResult {
+    pub on: bool,
+    /// How many rigid groups can move.
+    pub moving: usize,
+    /// Where the running mechanism has the joints now (degrees, mm).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<JointValues>,
+    /// How fast it runs: 1 is real time, less when working it out takes longer than that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// A moving rigid group of the run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SimulatedGroup {

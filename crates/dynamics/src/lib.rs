@@ -72,6 +72,8 @@ pub use model::Profile;
 pub use model::STANDARD_GRAVITY;
 pub use model::Settings;
 pub use model::Stop;
+pub use system::Give;
+pub use system::Live;
 
 /// Why a simulation could not run or stopped.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -219,6 +221,8 @@ pub struct Trajectory {
 
 #[cfg(test)]
 mod endstop_tests;
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod loads_tests;
 #[cfg(test)]

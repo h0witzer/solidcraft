@@ -102,6 +102,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("pointcloud.list", "lists records"),
     ("route.list", "lists records"),
     ("settings.profile.list", "lists the settings profiles"),
+    ("soft.list", "lists records"),
     ("storage.list", "lists a plugin's storage"),
     ("tab.layout.list", "lists the window's layouts"),
     ("tab.view.list", "lists the window's views"),
