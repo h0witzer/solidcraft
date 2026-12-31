@@ -8206,6 +8206,7 @@ mod tests {
             section: None,
             support: None,
             accepted: None,
+            soft: None,
         });
         let plain = crate::write_design(&doc).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();

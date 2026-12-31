@@ -2153,6 +2153,7 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     ];
     if let Some(at) = v.iter().position(|i| i.id == "component.from_bodies") {
         v.splice(at + 1..at + 1, open_body_design_items(app, bodies));
+        v.splice(at + 1..at + 1, crate::browser_prompts::cable_rows(app, &targets));
     }
     if let [name] = targets.as_slice()
         && !crate::render_workspace::active(app)

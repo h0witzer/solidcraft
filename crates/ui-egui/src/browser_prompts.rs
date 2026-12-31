@@ -2,7 +2,7 @@
 //! command or a save while components are moved but not captured (a component moves in Move/Copy,
 //! `dialogs_move`), and the stiffness a soft part bends with.
 
-use serde_json::json;
+use serde_json::{Value, json};
 use solidcraft_engine::doc::SoftPart;
 
 use crate::SolveApp;
@@ -36,13 +36,14 @@ pub(crate) fn capture_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The stiffness of a soft part, asked before the part is made soft when nothing says how stiff it
-/// is, and changed later.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The stiffness of a soft part or of cables, asked before a part is made soft when nothing says how
+/// stiff it is, and changed later.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Stiffness {
     /// The design it is asked for.
     session: u64,
-    component: u64,
+    /// What it is asked for, as `soft.set` takes it: a `component`, or `cables`.
+    of: Value,
     mpa: f64,
 }
 
@@ -60,31 +61,65 @@ fn known_stiffness(app: &SolveApp, component: u64) -> Option<Option<f64>> {
 
 /// The menu rows of a part: Make Soft, or Make Stiff and Stiffness.
 pub(crate) fn soft_rows(app: &SolveApp, component: u64) -> Vec<ui_kit::Item> {
-    let (known, on) = (known_stiffness(app, component), json!({ "component": component }));
-    let ask = |label: &str| act("ui.softStiffness", label, "component").with(on.clone()).on(known.is_some());
-    if app.session.doc.components.iter().any(|c| c.id == component && c.bends().is_some()) {
-        return vec![cmd(app, "soft.clear", "Make Stiff").with(on.clone()), ask(tr!("soft.stiffness_ask"))];
+    let soft = app.session.doc.components.iter().any(|c| c.id == component && c.bends().is_some());
+    rows(app, &json!({ "component": component }), soft, known_stiffness(app, component))
+}
+
+/// The same rows for those of `bodies` that are cables which can be soft. None when there are none.
+pub(crate) fn cable_rows(app: &SolveApp, bodies: &[String]) -> Vec<ui_kit::Item> {
+    let doc = &app.session.doc;
+    if doc.cable_routes.is_empty() {
+        return Vec::new();
+    }
+    let model = app.session.model.state();
+    let routes = bodies.iter().filter_map(|b| doc.cable_of(model.body(b)?)).filter(|r| doc.soft_cable(r).is_ok()).collect::<Vec<_>>();
+    let Some(first) = routes.first() else { return Vec::new() };
+    let ids: Vec<u64> = routes.iter().map(|r| r.id).collect();
+    let soft = routes.iter().all(|r| r.bends().is_some());
+    rows(app, &json!({ "cables": ids }), soft, Some(Some(doc.cable_stuff(first, "").young / 1e6)))
+}
+
+fn rows(app: &SolveApp, of: &Value, soft: bool, known: Option<Option<f64>>) -> Vec<ui_kit::Item> {
+    let mut asked = of.clone();
+    asked["stiffness"] = json!(known.flatten());
+    let ask = |label: &str| act("ui.softStiffness", label, "component").with(asked.clone()).on(known.is_some());
+    if soft {
+        return vec![cmd(app, "soft.clear", "Make Stiff").with(of.clone()), ask(tr!("soft.stiffness_ask"))];
     }
     match known {
         Some(None) => vec![ask(tr!("soft.make_soft_ask"))],
-        _ => vec![cmd(app, "soft.set", "Make Soft").with(on.clone()).on(known.is_some())],
+        _ => vec![cmd(app, "soft.set", "Make Soft").with(of.clone()).on(known.is_some())],
     }
 }
 
-/// Open the Stiffness window for `component`.
-pub(crate) fn ask_stiffness(app: &mut SolveApp, component: u64) {
-    let mpa = known_stiffness(app, component).flatten().unwrap_or(RUBBER);
-    app.tree.stiffness_prompt = Some(Stiffness { session: app.session.uid, component, mpa });
+/// Open the Stiffness window for what `asked` names, with the stiffness it has.
+pub(crate) fn ask_stiffness(app: &mut SolveApp, asked: &Value) {
+    let mut of = asked.clone();
+    let mpa = of.as_object_mut().and_then(|of| of.remove("stiffness")).and_then(|v| v.as_f64()).unwrap_or(RUBBER);
+    app.tree.stiffness_prompt = Some(Stiffness { session: app.session.uid, of, mpa });
 }
 
-/// The Stiffness window: OK makes the part soft with it.
+/// What the design calls the part or the cables `of` names; none once they are gone.
+fn called(app: &SolveApp, of: &Value) -> Option<String> {
+    let doc = &app.session.doc;
+    if let Some(id) = of["component"].as_u64() {
+        return doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone());
+    }
+    let ids = of["cables"].as_array()?;
+    let names: Option<Vec<&str>> =
+        ids.iter().map(|id| doc.cable_routes.iter().find(|r| Some(r.id) == id.as_u64()).map(|r| r.name.as_str())).collect();
+    match names?.as_slice() {
+        [first, .., last] => Some(format!("{first} … {last}")),
+        [one] => Some((*one).to_string()),
+        [] => None,
+    }
+}
+
+/// The Stiffness window: OK makes the part, or the cables, soft with it.
 pub(crate) fn stiffness_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut asked) = app.tree.stiffness_prompt.take() else { return };
     // Another design came up, or the part went: there is nothing to ask any more.
-    let Some(name) = app.session.doc.components.iter().find(|c| c.id == asked.component && app.session.uid == asked.session).map(|c| c.name.clone())
-    else {
-        return;
-    };
+    let Some(name) = called(app, &asked.of).filter(|_| app.session.uid == asked.session) else { return };
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_soft_stiffness"), "component", &name)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -80.0))
         .show(ctx, true, |ui| {
@@ -93,7 +128,10 @@ pub(crate) fn stiffness_prompt(app: &mut SolveApp, ctx: &egui::Context) {
             ui_kit::text(ui, tr!("soft.stiffness_guide"), ui_kit::Text::Note("soft_stiffness"));
         });
     match action {
-        ui_kit::Action::Ok => drop(app.run("soft.set", json!({"component": asked.component, "stiffness": asked.mpa}))),
+        ui_kit::Action::Ok => {
+            asked.of["stiffness"] = json!(asked.mpa);
+            drop(app.run("soft.set", asked.of));
+        }
         ui_kit::Action::None if !closed => app.tree.stiffness_prompt = Some(asked),
         _ => {}
     }

@@ -7,6 +7,7 @@
 //! ([`solidcraft_dynamics::Give`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use solidcraft_doc::IDENTITY;
 use solidcraft_dynamics::{Give, Live};
@@ -50,7 +51,7 @@ fn forces(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = ForcesResult { on, moving: 0, joints: Vec::new(), pace: None, warnings: Vec::new(), param_warnings: Vec::new() };
     if on {
         let mechanism = s.mechanism(1.0 / 960.0)?;
-        (out.moving, out.warnings) = (mechanism.start.len(), mechanism.map.warnings);
+        (out.moving, out.warnings) = (mechanism.places.start.len(), mechanism.map.warnings);
         let now = s.forces.get_or_insert_default();
         (out.joints, out.pace) = (now.values.iter().filter_map(shown).collect(), now.pace);
     } else if s.forces.take().is_some() {
@@ -63,13 +64,19 @@ fn forces(s: &mut Session, p: &Value) -> Result<Value> {
 pub struct Mechanism {
     live: Live,
     map: Mapping,
+    pub places: Arc<Places>,
+    /// What the solver said of each joint at the start, to count its turns as the design does.
+    first: Vec<Vec<f64>>,
+}
+
+/// Where the placements are with the bodies anywhere. It stays the same while the mechanism runs, so each
+/// soft part has it on its own thread.
+pub struct Places {
     /// Each body's centre of mass and axes where the design has it.
     start: Vec<(Vec3, Quat)>,
     /// Every placement's body, if it has one that moves, its parent and where the design has it in
     /// the world.
     placed: BTreeMap<u64, (Option<usize>, u64, Mat)>,
-    /// What the solver said of each joint at the start, to count its turns as the design does.
-    first: Vec<Vec<f64>>,
 }
 
 fn rigid(turn: &Mat3, at: Vec3) -> Mat {
@@ -102,7 +109,21 @@ impl Session {
         let live = Live::new(&model, step).map_err(|e| bad(CMD, e.to_string()))?;
         let body = |id: u64| map.group_of.get(&id).and_then(|g| map.bodies.get(g)).map(|p| p.index);
         let placed = doc.occurrences.iter().map(|o| (o.id, (body(o.id), o.parent, joints::occurrence_world(&doc, o.id)))).collect();
-        Ok(Mechanism { first: live.values(), live, map, start, placed })
+        Ok(Mechanism { first: live.values(), live, map, places: Arc::new(Places { start, placed }) })
+    }
+}
+
+impl Places {
+    /// The body placement `occurrence` moves with; none when it stays.
+    pub fn body(&self, occurrence: u64) -> Option<usize> {
+        self.placed.get(&occurrence).and_then(|p| p.0)
+    }
+    /// Where placement `occurrence` is in the world with the bodies at `poses`.
+    pub fn at(&self, poses: &[(Vec3, Quat)], occurrence: u64) -> Mat {
+        let Some((body, _, world)) = self.placed.get(&occurrence) else { return IDENTITY };
+        let Some((now, start)) = body.and_then(|b| Some((poses.get(b)?, self.start.get(b)?))) else { return *world };
+        let turn = now.1.compose(start.1.conjugate()).to_mat3();
+        mat_mul(&rigid(&turn, now.0 - turn.mul_vec(start.0)), world)
     }
 }
 
@@ -123,28 +144,17 @@ impl Mechanism {
         let way = |(a, b): (&(Vec3, Quat), &(Vec3, Quat))| (b.0 - a.0).length() + 100.0 * b.1.compose(a.1.conjugate()).rotation_vector().length();
         poses.iter().zip(&self.live.poses()).map(way).fold(0.0, f64::max)
     }
-    /// The body placement `occurrence` moves with; none when it stays.
-    pub fn body(&self, occurrence: u64) -> Option<usize> {
-        self.placed.get(&occurrence).and_then(|p| p.0)
-    }
-    /// Where placement `occurrence` is in the world with the bodies at `poses`.
-    pub fn at(&self, poses: &[(Vec3, Quat)], occurrence: u64) -> Mat {
-        let Some((body, _, world)) = self.placed.get(&occurrence) else { return IDENTITY };
-        let Some((now, start)) = body.and_then(|b| Some((poses.get(b)?, self.start.get(b)?))) else { return *world };
-        let turn = now.1.compose(start.1.conjugate()).to_mat3();
-        mat_mul(&rigid(&turn, now.0 - turn.mul_vec(start.0)), world)
-    }
     /// The placements that are elsewhere than in the design with the bodies at `poses`, each in its parent.
     pub fn moves(&self, poses: &[(Vec3, Quat)]) -> BTreeMap<u64, Mat> {
         let mut out = BTreeMap::new();
-        for (id, (body, parent, _)) in &self.placed {
+        for (id, (body, parent, _)) in &self.places.placed {
             // what moves with what it is in stays there
-            if *body == self.body(*parent) {
+            if *body == self.places.body(*parent) {
                 continue;
             }
-            let within = if *parent == 0 { Some(IDENTITY) } else { mat_inverse(&self.at(poses, *parent)) };
+            let within = if *parent == 0 { Some(IDENTITY) } else { mat_inverse(&self.places.at(poses, *parent)) };
             if let Some(back) = within {
-                out.insert(*id, mat_mul(&back, &self.at(poses, *id)));
+                out.insert(*id, mat_mul(&back, &self.places.at(poses, *id)));
             }
         }
         out

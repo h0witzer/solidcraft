@@ -578,6 +578,7 @@ mod tests {
             section: None,
             support: None,
             accepted: None,
+            soft: None,
         };
         let home = Rigid3::IDENTITY;
         let [x, y, _] = cad_geom::frame::frame([0.3, -0.8, 0.5], [0.9, 0.4, 0.1]).unwrap();

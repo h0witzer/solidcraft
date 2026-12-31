@@ -204,12 +204,18 @@ impl DragMotions {
     /// nothing sorted yet; none when the world's bodies are not the ones the design's placements
     /// walk gives, one path each.
     fn new(app: &SolveApp, doc: Arc<Document>, world: Arc<ModelState>, pending: &BTreeMap<u64, Mat>) -> Option<DragMotions> {
-        let paths = solidcraft_engine::doc::world_body_paths(&doc, &app.session.model.state());
+        let mut paths = solidcraft_engine::doc::world_body_paths(&doc, &app.session.model.state());
         // The walk must be the world's own: one path per body, each placing the body's component.
         let placed: HashMap<u64, u64> = doc.occurrences.iter().map(|o| (o.id, o.component)).collect();
         let component = |path: &Vec<u64>| path.last().and_then(|o| placed.get(o)).copied().unwrap_or(0);
         if paths.len() != world.bodies.len() || world.bodies.iter().zip(&paths).any(|(b, p)| b.component != component(p)) {
             return None;
+        }
+        // A cable is the design's own, and goes with the part it is tied to when there is only one.
+        for (path, b) in paths.iter_mut().zip(&world.bodies).filter(|_| !doc.cable_routes.is_empty()) {
+            if let Some(on) = doc.cable_of(b).and_then(|r| r.carried_by()) {
+                *path = on.to_vec();
+            }
         }
         let transforms = doc.occurrences.iter().map(|o| (o.id, pending.get(&o.id).copied().unwrap_or(o.transform))).collect();
         let by_name = world.bodies.iter().enumerate().map(|(i, b)| (b.name.clone(), i)).collect();

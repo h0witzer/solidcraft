@@ -1370,7 +1370,7 @@ mod tests {
         run(&mut h, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
         run(&mut h, "motion.play", json!({"study": "Swing", "step": 5, "preview": true}));
         h.frames(2);
-        let along = |degrees: f64| Vec3::new(55.0 * degrees.to_radians().cos(), 55.0 * degrees.to_radians().sin(), 10.0);
+        let along = |degrees: f64| Vec3::new(55.0 * degrees.to_radians().det_cos(), 55.0 * degrees.to_radians().det_sin(), 10.0);
         let (a, b) = (screen(&mut h, along(45.0)), screen(&mut h, along(80.0)));
         press_and_move(&mut h, a, b);
         assert!(h.app.viewport.joint_drag.is_some() && h.app.session.play_preview.is_none(), "the drag takes over from the step");
@@ -2676,6 +2676,35 @@ mod tests {
         let motions = crate::viewport::joint_motions::motions(&h.app);
         assert_eq!(motions.len(), 3, "the arm, the rib and the bead move on the GPU");
         assert_ne!(motions.of(slot), solidcraft_viewport_gpu::view::UNMOVED, "the bead, and its picture with it");
+        release(&mut h, b);
+    }
+
+    /// A cable tied to the dragged part alone goes with it in the frames of the drag, as its body does
+    /// once the part is let go. One that is tied to another part too stays as it was laid.
+    #[test]
+    fn a_drag_moves_a_cable_tied_to_the_part_alone() {
+        let (mut h, _, a, b) = hinged_arm();
+        let on = |o: &str, x: i32| json!({"occurrence": o, "point": [x, 0, 10]});
+        for (name, ends) in [("Wire", [on("Arm", 15), on("Arm", 35)]), ("Loop", [on("Base", -5), on("Arm", 25)])] {
+            run(&mut h, "route.create", json!({"name": name, "od": 1, "anchors": ends}));
+            run(&mut h, "route.body", json!({"route": name, "body_name": name}));
+        }
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        h.app.viewport.suspend_refinement = true;
+        h.frames(2);
+        press_and_move(&mut h, a, b);
+        h.frames(1);
+        let motions = crate::viewport::joint_motions::motions(&h.app);
+        let moved = |name: &str| motions.of(slot_of(&h, name)) != solidcraft_viewport_gpu::view::UNMOVED;
+        assert!(slot_of(&h, "Wire") != 0 && slot_of(&h, "Loop") != 0, "both are in the scene");
+        assert_eq!((moved("Wire"), moved("Loop"), motions.len()), (true, false, 2), "the arm and its own wire");
         release(&mut h, b);
     }
 

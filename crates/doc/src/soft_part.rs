@@ -1,14 +1,15 @@
-//! Soft parts: which joints hold them, which one places them, and what they are made of.
+//! Soft parts and cables: what holds them, which joint places a part, and what they are made of.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
-use crate::assembly::{Mat, apply_point, apply_vector, mat_mul};
+use crate::assembly::{IDENTITY, Mat, apply_point, apply_vector, mat_inverse, mat_mul};
 use crate::joints::Joint;
 use crate::physical_material::{Elasticity, PropertyData};
-use crate::{Component, Document, SoftPart};
+use crate::routes::{CableRoute, RouteAnchor};
+use crate::{Component, Document, FeatureKind, ModelBody, SoftPart};
 
 /// What a soft part bends as: Young's modulus (Pa), Poisson's ratio and density (kg/m³).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +40,19 @@ pub enum SoftTurns {
     /// Any way (a spring's hook on a pin).
     Any,
 }
+
+/// A cable of a set length between the two parts it is anchored to. Straight, it runs along x from
+/// the origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoftCable {
+    pub diameter: f64,
+    pub length: f64,
+    pub holds: [SoftHold; 2],
+}
+
+/// Young's modulus of a cable that is given none, MPa: a stranded wire in silicone, over its whole
+/// section. Its strands slide on each other, so its material says nothing of how it bends.
+const WIRE: f64 = 30.0;
 
 /// Where in the world each of `holds` has the whole soft part, with the parts that hold it where
 /// `placed` says. An end that can turn points along the line between the two joints' origins.
@@ -107,6 +121,13 @@ fn poisson(young: f64) -> f64 {
     if young < 1e8 { 0.45 } else { 0.3 }
 }
 
+impl CableRoute {
+    /// How the cable bends. None for a stiff one, also one that was soft before.
+    pub fn bends(&self) -> Option<SoftPart> {
+        self.soft.filter(|soft| !soft.stiff)
+    }
+}
+
 impl Component {
     /// How the part bends. None for a stiff one, also one that was soft before.
     pub fn bends(&self) -> Option<SoftPart> {
@@ -115,6 +136,65 @@ impl Component {
 }
 
 impl Document {
+    /// Whether any part or cable is soft.
+    pub fn any_soft(&self) -> bool {
+        self.components.iter().any(|c| c.bends().is_some()) || self.cable_routes.iter().any(|r| r.bends().is_some())
+    }
+
+    /// Whether `body` is a soft part's or a soft cable's: it is drawn as it bends.
+    pub fn is_soft(&self, body: &ModelBody) -> bool {
+        self.components.iter().any(|c| c.id == body.component && c.bends().is_some()) || self.cable_of(body).is_some_and(|r| r.bends().is_some())
+    }
+
+    /// The route of the cable `body` is.
+    pub fn cable_of(&self, body: &ModelBody) -> Option<&CableRoute> {
+        let FeatureKind::CableBody { route, .. } = self.feature(body.feature)?.kind else { return None };
+        self.cable_routes.iter().find(|r| r.id == route)
+    }
+
+    /// The cable of `route` as its anchors hold it, or why it cannot be soft. It leaves an anchor along
+    /// its direction; one without lets it turn any way.
+    pub fn soft_cable(&self, route: &CableRoute) -> std::result::Result<SoftCable, &'static str> {
+        let Some(lengths) = &route.lengths else { return Err("it has no length of its own: give its route `lengths` or a `cut_length`") };
+        let ([a, b], [length]) = (&route.anchors[..], &lengths[..]) else { return Err("it has more than two anchors") };
+        let (Some(diameter), None) = (route.od, route.section.as_ref()) else { return Err("it is not round") };
+        if route.support.is_some() {
+            return Err("it lies on a guide");
+        }
+        let placed = |a: &RouteAnchor| {
+            let on = a.occurrence.last().map_or(Some((0, 0)), |id| self.occurrences.iter().find(|o| o.id == *id).map(|o| (o.id, o.component)));
+            // the part is found again by its own placement alone
+            let (by, _) =
+                on.filter(|(id, made_on)| *made_on == a.component && (*id == 0 || self.occurrence_path(*id).as_ref() == Some(&a.occurrence)))?;
+            Some((by, self.placement_frame(&a.occurrence).ok()?))
+        };
+        let (Some((by_a, ma)), Some((by_b, mb))) = (placed(a), placed(b)) else { return Err("an anchor is not on its part any more") };
+        let (pa, pb) = (apply_point(&ma, a.point), apply_point(&mb, b.point));
+        let leaves = |m: &Mat, a: &RouteAnchor| a.direction.map_or(pb - pa, |d| apply_vector(m, d));
+        let (da, db) = (leaves(&ma, a), leaves(&mb, b));
+        // Seen from the part, so that the part moving turns it no other way.
+        let (Some(from_a), Some(from_b)) = (mat_inverse(&ma), mat_inverse(&mb)) else { return Err("an anchor is not on its part any more") };
+        let own = apply_vector(&from_a, da);
+        let near = if own.x < 0.0 { [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], IDENTITY[2], IDENTITY[3]] } else { IDENTITY };
+        let on_a = turned(&near, Vec3::ZERO, a.point, apply_vector(&near, Vec3::X), own);
+        let start = mat_mul(&ma, &on_a);
+        // Its far end is turned with it by the shortest way, so that it is not twisted. One that comes
+        // straight back does so in the plane of its two ends.
+        let back = da.cross(pb - pa);
+        let half = if da.dot(db) < 0.0 && back.len() > 1e-9 { turned(&start, Vec3::ZERO, pa, da, back.cross(da)) } else { start };
+        let far = Vec3::new(*length, 0.0, 0.0);
+        let on_b = mat_mul(&from_b, &turned(&half, far, pb, apply_vector(&half, Vec3::X), db));
+        let turns = |a: &RouteAnchor| if a.direction.is_some() { SoftTurns::No } else { SoftTurns::Any };
+        let holds = [SoftHold { by: by_a, on: on_a, at: Vec3::ZERO, turns: turns(a) }, SoftHold { by: by_b, on: on_b, at: far, turns: turns(b) }];
+        Ok(SoftCable { diameter, length: *length, holds })
+    }
+
+    /// What the cable of `route`, whose body is `body`, bends as.
+    pub fn cable_stuff(&self, route: &CableRoute, body: &str) -> SoftStuff {
+        let young = route.soft.and_then(|soft| soft.stiffness).unwrap_or(WIRE) * 1e6;
+        SoftStuff { young, poisson: poisson(young), density: self.density(body) * 1000.0 }
+    }
+
     /// The placements of soft parts, each with the joints that hold it: first the one that places
     /// it, then the others, which only pull on it.
     pub fn soft_occurrences(&self) -> Vec<(u64, Vec<u64>)> {
@@ -209,12 +289,13 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
+
     use super::*;
-    use crate::assembly::IDENTITY;
 
     /// A pin at `at`, turned about Z by `deg`.
     fn pin(at: Vec3, deg: f64) -> Mat {
-        let (s, c) = deg.to_radians().sin_cos();
+        let (s, c) = deg.to_radians().det_sin_cos();
         [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [at.x, at.y, at.z, 1.0]]
     }
 
@@ -268,6 +349,47 @@ mod tests {
             assert!(at.iter().flatten().flatten().all(|v| v.is_finite()));
         }
     }
+
+    /// A cable leaves each anchor along its direction, or along the line between them, ends where they
+    /// are, and is as little twisted as can be, also where it comes straight back.
+    #[test]
+    fn a_soft_cable_ends_where_its_anchors_are_and_leaves_along_them() {
+        let place = |id: u64, at: [f64; 3]| {
+            let m = pin(Vec3::new(at[0], at[1], at[2]), 30.0 * id as f64);
+            serde_json::from_value(serde_json::json!({"id": id, "component": id, "name": "part", "transform": m})).unwrap()
+        };
+        let (from, to) = ([1.0, 2.0, 3.0], [21.0, 2.0, 3.0]);
+        for (da, db) in [
+            (None, None),
+            (Some([0.0, 0.0, 1.0]), None),
+            (Some([0.0, 0.0, 1.0]), Some([0.0, 0.0, -1.0])),
+            (Some([0.0, 1.0, 0.0]), Some([0.0, 1.0, 0.0])),
+        ] {
+            let anchor = |id: u64, d: Option<[f64; 3]>| serde_json::json!({"occurrence": [id], "component": id, "point": [0, 0, 0], "direction": d});
+            let route = serde_json::json!({"id": 9, "name": "wire", "anchors": [anchor(1, da), anchor(2, db)], "od": 1.3, "lengths": [30]});
+            let route: CableRoute = serde_json::from_value(route).unwrap();
+            let doc = Document {
+                components: (1..3).map(|id| crate::Component { id, ..Default::default() }).collect::<Vec<_>>().into(),
+                occurrences: vec![place(1, from), place(2, to)],
+                ..Default::default()
+            };
+            let cable = doc.soft_cable(&route).unwrap();
+            let at = soft_places(&cable.holds, &|id| doc.placement_frame(&[id]).unwrap());
+            let [a, b] = &at[..] else { panic!("two places") };
+            assert!(near(apply_point(a, cable.holds[0].at), Vec3::from(from)) && near(apply_point(b, cable.holds[1].at), Vec3::from(to)));
+            // as the anchor's part turns it
+            let way = |id: u64, d: Option<[f64; 3]>| d.map_or(Vec3::X, |d| apply_vector(&doc.placement_frame(&[id]).unwrap(), Vec3::from(d)));
+            let (wa, wb) = (way(1, da), way(2, db));
+            assert!(near(apply_vector(a, Vec3::X), wa) && near(apply_vector(b, Vec3::X), wb), "{da:?} {db:?}");
+            // what is square to both ways is the same at both ends
+            let square = if wa.cross(wb).len() > 1e-6 { wa.cross(wb) } else { wa.cross(Vec3::from(to) - Vec3::from(from)) };
+            let own = |m: &Mat| [Vec3::X, Vec3::Y, Vec3::Z].map(|e| apply_vector(m, e).dot(square));
+            assert!(own(a).iter().zip(own(b)).all(|(a, b)| (a - b).abs() < 1e-9 * (1.0 + square.len())), "{da:?} {db:?}");
+            // soft or not, its body is the same
+            assert!(route.lies_as(&CableRoute { soft: Some(SoftPart::default()), ..route.clone() }));
+        }
+    }
+
     #[test]
     fn a_contact_set_stops_joints_only_with_two_stiff_parts() {
         // components 1 and 2 stiff, 3 soft where asked, each placed once under its own number

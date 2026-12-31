@@ -48,9 +48,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.softStiffness" => {
-            if let Some(component) = id_of(p, "component") {
-                crate::browser_prompts::ask_stiffness(app, component);
-            }
+            crate::browser_prompts::ask_stiffness(app, p);
         }
         "ui.extractComponent" => {
             if let Some(component) = id_of(p, "component") {

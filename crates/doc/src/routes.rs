@@ -125,6 +125,24 @@ pub struct CableRoute {
     /// the cable is solved free of supports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support: Option<RouteSupport>,
+    /// The cable bends, unless it is kept stiff ([`Self::bends`]): it is drawn moving between its
+    /// anchors, at its length ([`Document::soft_cable`]). Its body stays the cable at rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft: Option<crate::SoftPart>,
+}
+
+impl CableRoute {
+    /// Whether the cable's body is the same along `other`: whether it is soft is only for how it is drawn.
+    pub fn lies_as(&self, other: &CableRoute) -> bool {
+        *self == CableRoute { soft: self.soft, ..other.clone() }
+    }
+
+    /// The occurrence path of the one part all its anchors are on: the cable goes with that part.
+    pub fn carried_by(&self) -> Option<&[u64]> {
+        let on = self.anchors.first()?.occurrence.as_slice();
+        let goes = |occurrence: &Vec<u64>| occurrence.as_slice() == on;
+        (self.anchors.iter().all(|a| goes(&a.occurrence)) && self.support.iter().all(|s| goes(&s.occurrence))).then_some(on)
+    }
 }
 
 /// A saved route's rounded-edge support: the guide its cable was installed against. The
@@ -254,7 +272,10 @@ impl Document {
     pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
         let route = |d: &Document, id: u64| d.cable_routes.iter().find(|r| r.id == id).cloned();
         self.features.iter().chain(&other.features).any(|f| match f.kind {
-            crate::FeatureKind::CableBody { route: id, .. } => route(self, id) != route(other, id),
+            crate::FeatureKind::CableBody { route: id, .. } => match (route(self, id), route(other, id)) {
+                (Some(a), Some(b)) => !a.lies_as(&b),
+                (a, b) => a != b,
+            },
             _ => false,
         })
     }

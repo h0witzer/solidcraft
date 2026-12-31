@@ -1,8 +1,10 @@
-//! Soft parts (`Component::soft`) drawn bent between the faces their joints hold.
+//! Soft parts (`Component::soft`) drawn bent between the faces their joints hold, and soft cables
+//! (`CableRoute::soft`) between their anchors.
 //!
 //! The design has each part straight, and the model scene leaves a soft one out while it is drawn
 //! here. Softcore measures the straight body once, on a thread of its own (seconds; the part is
-//! drawn straight until then), and runs it there. Every frame tells that thread where the joints
+//! drawn straight until then), and runs it there; a cable is known from its diameter and length,
+//! and is there at once. Every frame tells that thread where the joints
 //! have what holds the part: in the design, or in the frame of a joint drag, a drive or a study
 //! shown now (`Session::drag_moves`). The bent mesh it gives back goes to the renderer's one
 //! moving layer. A part that has come to rest costs nothing until something that holds it moves, or the
@@ -17,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cad_values::Vec3;
-use softcore::part::{Cannot, Place, STEP, Soft, Straight, Stuff};
+use softcore::part::{Cannot, Place, Soft, Straight, Stuff};
 use softcore::{Quat, Solid, V3};
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, SoftHold, SoftStuff, SoftTurns, mat_inverse, mat_mul};
 use solidcraft_engine::geom::{Aabb3, Mesh};
@@ -40,14 +42,40 @@ struct Rest {
     mesh: softcore::Mesh,
     stuff: Stuff,
     held: Vec<Vec<u32>>,
+}
+
+/// A soft part or cable of the design.
+struct Found {
+    /// Its placement, or the cable's route.
+    id: u64,
+    /// Its body in the world shown, and in its component.
+    body: String,
+    own: String,
+    /// What the design calls it.
+    label: String,
+    holds: Vec<SoftHold>,
+    /// The other parts it touches.
+    others: Vec<u64>,
+    around: Around,
+    straight: Unbent,
+    /// The same for what bends alike and is held alike.
     key: u64,
 }
 
+/// What a soft part or cable is before it bends.
+enum Unbent {
+    Part(Rest, Arc<Mesh>),
+    /// Its diameter and length (m), and the way its middle lies off the line between its ends.
+    Cable([f32; 2], Stuff, V3),
+}
+
 /// A part measured once for all its placements: the first thread to ask does it, the others wait.
-type Known = Arc<OnceLock<Result<Arc<Straight>, Cannot>>>;
+type Known = Arc<OnceLock<Measured>>;
+type Measured = Result<Arc<Straight>, Cannot>;
 
 /// The stiff parts a soft one can touch, as Softcore takes them: of each that clamps it, in the
 /// coordinates of the straight part as that hold has it, and the others, each in its own.
+#[derive(Default)]
 struct Around {
     holds: Vec<Option<softcore::Mesh>>,
     others: Vec<softcore::Mesh>,
@@ -74,7 +102,7 @@ struct Told {
     ended: bool,
     /// Forces are on: the mechanism's thread leads this one from here on.
     lead: Option<Lead>,
-    part: Option<Result<Arc<Straight>, Cannot>>,
+    part: Option<Measured>,
     bent: Option<Arc<Bent>>,
 }
 
@@ -94,10 +122,11 @@ impl Drop for Runner {
 }
 
 impl Runner {
-    fn start(rest: Rest, around: Around, known: Known, to: Vec<Place>, ctx: egui::Context) -> Option<Runner> {
+    /// Start on what `measure` says of the part. It comes to bow the way `bow` until its holds have it.
+    fn start(measure: impl FnOnce() -> Measured + Send + 'static, around: Around, bow: V3, to: Vec<Place>, ctx: egui::Context) -> Option<Runner> {
         let told = Arc::new((Mutex::new(Told { to, ..Told::default() }), Condvar::new()));
         let mine = told.clone();
-        std::thread::Builder::new().name("soft part".into()).spawn(move || run(&rest, &around, &known, &mine, &ctx)).ok()?;
+        std::thread::Builder::new().name("soft part".into()).spawn(move || run(measure, &around, bow, &mine, &ctx)).ok()?;
         Some(Runner { told })
     }
 
@@ -119,9 +148,9 @@ impl Runner {
     }
 }
 
-fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar), ctx: &egui::Context) {
+fn run(measure: impl FnOnce() -> Measured, around: &Around, bow: V3, told: &(Mutex<Told>, Condvar), ctx: &egui::Context) {
     let lock = || told.0.lock().unwrap_or_else(|e| e.into_inner());
-    let part = known.get_or_init(|| Straight::measure(&rest.mesh, rest.stuff, &rest.held, CUBES).map(Arc::new)).clone();
+    let part = measure();
     lock().part = Some(part.clone());
     ctx.request_repaint();
     let Ok(part) = part else { return };
@@ -129,6 +158,7 @@ fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar
     let solid = |m: &softcore::Mesh| Arc::new(Solid::new(m));
     let holds: Vec<_> = around.holds.iter().map(|m| m.as_ref().map(solid)).collect();
     let mut soft = Soft::among(part, first, &holds, &around.others.iter().map(solid).collect::<Vec<_>>());
+    soft.bow(bow);
     let (mut last, mut shown) = (Instant::now(), false);
     let mut serial = 0;
     let mut show = |soft: &Soft| {
@@ -183,14 +213,14 @@ fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar
 fn led(soft: &mut Soft, lead: &Lead, hand: impl Fn() -> Hand, show: &mut impl FnMut(&Soft)) {
     while let Ok(order) = lead.orders.recv() {
         match order {
-            Order::Lean(to) => {
+            Order::Lean(poses) => {
                 soft.pull(hand());
-                if lead.answers.send((soft.lean(&to, STEP), soft.calm())).is_err() {
+                if lead.answers.send((lead.give(soft, &poses), soft.calm())).is_err() {
                     return;
                 }
             }
-            Order::Follow(to, shown) => {
-                soft.follow(&to, STEP);
+            Order::Follow(poses, shown) => {
+                lead.follow(soft, &poses);
                 if shown {
                     show(soft);
                 }
@@ -199,7 +229,7 @@ fn led(soft: &mut Soft, lead: &Lead, hand: impl Fn() -> Hand, show: &mut impl Fn
     }
 }
 
-/// A placement of a soft part.
+/// A placement of a soft part, or a soft cable.
 struct Live {
     /// Its body in the world shown, and in its component.
     body: String,
@@ -321,7 +351,7 @@ pub(crate) fn let_go(app: &mut SolveApp) -> bool {
 pub(super) fn measured(app: &SolveApp) -> bool {
     let (s, now) = (&app.viewport.soft_parts, &app.session);
     let found = s.of.as_ref().is_some_and(|(d, m)| Arc::ptr_eq(d, &now.doc) && Arc::ptr_eq(m, &now.model.state()));
-    (found && measuring(app).is_none()) || now.doc.components.iter().all(|c| c.bends().is_none())
+    (found && measuring(app).is_none()) || !now.doc.any_soft()
 }
 
 /// Forces are on: each soft part's thread is led from here on, by what `by` makes of its holds and the
@@ -393,8 +423,7 @@ pub(crate) fn layer(app: &SolveApp) -> Option<MovingLayer> {
 /// them, and the scene of them bent. `free`: the renderer's one moving layer is not taken.
 pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
     let mut s = std::mem::take(&mut app.viewport.soft_parts);
-    let any = app.session.doc.components.iter().any(|c| c.bends().is_some());
-    if any && app.viewport.gpu.is_some() {
+    if app.session.doc.any_soft() && app.viewport.gpu.is_some() {
         find(app, ctx, &mut s);
         for l in s.live.values() {
             l.runner.hold(&places(app, &l.holds, &l.others));
@@ -454,83 +483,127 @@ pub(super) fn place(m: &Mat) -> Place {
     (Quat { v: softcore::v3(x, y, z), w }.unit(), softcore::v3(tx, ty, tz))
 }
 
-/// The soft parts of the design, each on a thread of its own: found again when the design or its
-/// model changes. One whose body, stiffness and held faces are as they were goes on.
+/// The soft parts and cables of the design, each on a thread of its own: found again when the design
+/// or its model changes. One whose body, stiffness and held faces are as they were goes on.
 fn find(app: &SolveApp, ctx: &egui::Context, s: &mut SoftParts) {
     let (doc, model) = (app.session.doc.clone(), app.session.model.state());
     if s.of.as_ref().is_some_and(|(d, m)| Arc::ptr_eq(d, &doc) && Arc::ptr_eq(m, &model)) {
         return;
     }
     let mut before = std::mem::take(&mut s.live);
-    let names = world_names(app, &doc, &model);
-    for (occurrence, joints) in doc.soft_occurrences() {
-        let Some(component) = doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.component) else { continue };
-        let Some(body) = model.bodies.iter().find(|b| b.component == component) else { continue };
-        let Some(name) = names.get(&occurrence) else { continue };
-        let Some(stuff) = doc.soft_stuff(component, body.definition_name()) else { continue };
-        let label = doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
-        let mesh = body.mesh();
-        let (mut holds, mut held) = (Vec::new(), Vec::new());
-        for j in joints.iter().filter_map(|id| doc.assembly.joints.iter().find(|j| j.id == *id)) {
-            let side = if j.a.occurrence == occurrence { &j.a } else { &j.b };
-            let faces: BTreeSet<u32> =
-                side.snap.own_faces().into_iter().filter_map(|n| solidcraft_engine::doc::face_called(body, n)).map(|f| f as u32).collect();
-            let on: Vec<u32> = (0u32..).zip(&mesh.tri_face).filter(|(_, f)| faces.contains(f)).map(|(t, _)| t).collect();
-            if on.is_empty() {
-                continue;
+    let (placed, own) = world_names(app, &doc, &model);
+    let parts = doc.soft_occurrences();
+    let parts = parts.iter().filter_map(|(occurrence, joints)| part(&doc, &model, *occurrence, joints, placed.get(occurrence)?.clone()));
+    let cables = model.bodies.iter().filter_map(|b| cable(&doc, b, own.get(&b.name)?.clone()));
+    for Found { id, body, own, label, holds, others, around, straight, key } in parts.chain(cables) {
+        let live = match before.remove(&id).filter(|l| l.key == key && l.around == around.key) {
+            Some(l) => {
+                let mesh = if let Unbent::Part(_, mesh) = straight { mesh } else { l.mesh.clone() };
+                Live { holds, others, body, own, label, mesh, ..l }
             }
-            if let Some(hold) = solidcraft_engine::doc::joints::held_from(&doc, &model, j, occurrence) {
-                holds.push(hold);
-                held.push(on);
-            }
-        }
-        let rest = rest(&mesh, stuff, held);
-        let mut others = doc.touched_by_soft(occurrence);
-        let around = around(&doc, &model, &holds, &mut others);
-        let live = match before.remove(&occurrence).filter(|l| l.key == rest.key && l.around == around.key) {
-            Some(l) => Live { holds, others, body: name.clone(), own: body.name.clone(), label, mesh, ..l },
             None => {
-                let key = rest.key;
-                let known = match s.known.iter().find(|(k, _)| *k == key) {
-                    Some((_, known)) => known.clone(),
-                    None => {
-                        let known = Known::default();
-                        s.known.push((key, known.clone()));
-                        let over = s.known.len().saturating_sub(KEPT);
-                        s.known.drain(..over);
-                        known
+                let (to, beside) = (places(app, &holds, &others), around.key);
+                let (mesh, runner) = match straight {
+                    Unbent::Part(rest, mesh) => {
+                        let known = match s.known.iter().find(|(k, _)| *k == key) {
+                            Some((_, known)) => known.clone(),
+                            None => {
+                                let known = Known::default();
+                                s.known.push((key, known.clone()));
+                                let over = s.known.len().saturating_sub(KEPT);
+                                s.known.drain(..over);
+                                known
+                            }
+                        };
+                        let measure =
+                            move || known.get_or_init(|| Straight::measure(&rest.mesh, rest.stuff, &rest.held, CUBES).map(Arc::new)).clone();
+                        (mesh, Runner::start(measure, around, V3::ZERO, to, ctx.clone()))
+                    }
+                    Unbent::Cable([diameter, length], stuff, bow) => {
+                        let part = Straight::wire(diameter, length, stuff).map(Arc::new);
+                        let mesh = part.as_ref().map_or_else(|_| Arc::default(), |p| Arc::new(as_drawn(p.mesh())));
+                        (mesh, Runner::start(move || part, around, bow, to, ctx.clone()))
                     }
                 };
-                let (to, beside) = (places(app, &holds, &others), around.key);
-                let Some(runner) = Runner::start(rest, around, known, to, ctx.clone()) else { continue };
-                Live {
-                    body: name.clone(),
-                    own: body.name.clone(),
-                    label,
-                    refused: false,
-                    holds,
-                    others,
-                    around: beside,
-                    key,
-                    mesh,
-                    runner,
-                    lines: None,
-                    skin: None,
-                    block: None,
-                }
+                let Some(runner) = runner else { continue };
+                Live { body, own, label, refused: false, holds, others, around: beside, key, mesh, runner, lines: None, skin: None, block: None }
             }
         };
-        s.live.insert(occurrence, live);
+        s.live.insert(id, live);
     }
     s.of = Some((doc, model));
     s.built = 0;
 }
 
-/// The name in the world of the one body each placement puts there.
-fn world_names(app: &SolveApp, doc: &Document, model: &ModelState) -> HashMap<u64, String> {
-    let Ok(world) = app.session.world_state() else { return HashMap::new() };
+/// The soft part placed as `occurrence`, whose body the world calls `name`.
+fn part(doc: &Document, model: &ModelState, occurrence: u64, joints: &[u64], name: String) -> Option<Found> {
+    let component = doc.occurrences.iter().find(|o| o.id == occurrence)?.component;
+    let body = model.bodies.iter().find(|b| b.component == component)?;
+    let stuff = doc.soft_stuff(component, body.definition_name())?;
+    let label = doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
+    let mesh = body.mesh();
+    let (mut holds, mut held) = (Vec::new(), Vec::new());
+    for j in joints.iter().filter_map(|id| doc.assembly.joints.iter().find(|j| j.id == *id)) {
+        let side = if j.a.occurrence == occurrence { &j.a } else { &j.b };
+        let faces: BTreeSet<u32> =
+            side.snap.own_faces().into_iter().filter_map(|n| solidcraft_engine::doc::face_called(body, n)).map(|f| f as u32).collect();
+        let on: Vec<u32> = (0u32..).zip(&mesh.tri_face).filter(|(_, f)| faces.contains(f)).map(|(t, _)| t).collect();
+        if on.is_empty() {
+            continue;
+        }
+        if let Some(hold) = solidcraft_engine::doc::joints::held_from(doc, model, j, occurrence) {
+            holds.push(hold);
+            held.push(on);
+        }
+    }
+    let (rest, key) = rest(&mesh, stuff, held);
+    let mut others = doc.touched_by_soft(occurrence);
+    let around = around(doc, model, &holds, &mut others);
+    Some(Found { id: occurrence, body: name, own: body.name.clone(), label, holds, others, around, straight: Unbent::Part(rest, mesh), key })
+}
+
+/// The soft cable `body` is, which the world calls `name`. It comes to bow the way it is laid.
+fn cable(doc: &Document, body: &ModelBody, name: String) -> Option<Found> {
+    let route = doc.cable_of(body).filter(|r| r.bends().is_some())?;
+    let cable = doc.soft_cable(route).ok()?;
+    let stuff = made_of(doc.cable_stuff(route, body.definition_name()));
+    let size = [cable.diameter, cable.length].map(|v| (v * 1e-3) as f32);
+    let ends = solidcraft_engine::doc::soft_places(&cable.holds, &|id| solidcraft_engine::doc::joints::occurrence_world(doc, id));
+    let middle = ends.iter().zip(&cable.holds).fold(Vec3::ZERO, |sum, (m, h)| sum + solidcraft_engine::doc::apply_point(m, h.at) * 0.5);
+    let laid = body.mesh();
+    let bow = laid.positions.iter().fold(Vec3::ZERO, |sum, p| sum + (*p - middle) / laid.positions.len() as f64);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    [size[0], size[1], stuff.young as f32, stuff.density as f32].map(f32::to_bits).hash(&mut h);
+    Some(Found {
+        id: route.id,
+        body: name,
+        own: body.name.clone(),
+        label: route.name.clone(),
+        holds: cable.holds.to_vec(),
+        others: Vec::new(),
+        around: Around { holds: vec![None, None], ..Around::default() },
+        straight: Unbent::Cable(size, stuff, meters(bow)),
+        key: h.finish(),
+    })
+}
+
+/// A cable's mesh as the app's own: all one face.
+fn as_drawn(m: &softcore::Mesh) -> Mesh {
+    Mesh { positions: m.verts.iter().map(millimeters).collect(), triangles: m.tris.clone(), tri_face: vec![0; m.tris.len()], ..Mesh::default() }
+}
+
+/// The names in the world of the one body each placement puts there, and of the design's own bodies.
+fn world_names(app: &SolveApp, doc: &Document, model: &ModelState) -> (HashMap<u64, String>, HashMap<String, String>) {
+    let Ok(world) = app.session.world_state() else { return Default::default() };
     let paths = solidcraft_engine::doc::world_body_paths(doc, model);
-    world.bodies.iter().zip(&paths).filter_map(|(b, path)| Some((*path.last()?, b.name.clone()))).collect()
+    let (mut placed, mut own) = (HashMap::new(), HashMap::new());
+    for (b, path) in world.bodies.iter().zip(&paths) {
+        match path.last() {
+            Some(id) => drop(placed.insert(*id, b.name.clone())),
+            None => drop(own.insert(b.definition_name().to_string(), b.name.clone())),
+        }
+    }
+    (placed, own)
 }
 
 fn millimeters(v: &V3) -> Vec3 {
@@ -572,14 +645,17 @@ fn around(doc: &Document, model: &ModelState, holds: &[SoftHold], others: &mut V
     Around { holds: held, others: meshes, key: h.finish() }
 }
 
-fn rest(mesh: &Mesh, stuff: SoftStuff, held: Vec<Vec<u32>>) -> Rest {
+fn rest(mesh: &Mesh, stuff: SoftStuff, held: Vec<Vec<u32>>) -> (Rest, u64) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let verts: Vec<V3> = mesh.positions.iter().map(|p| meters(*p)).collect();
     verts.iter().for_each(|v| [v.x, v.y, v.z].map(f32::to_bits).hash(&mut h));
     (&mesh.triangles, &held).hash(&mut h);
     [stuff.young, stuff.poisson, stuff.density].map(f64::to_bits).hash(&mut h);
-    let stuff = Stuff { young: stuff.young, poisson: stuff.poisson, density: stuff.density };
-    Rest { mesh: softcore::Mesh { verts, tris: mesh.triangles.clone() }, stuff, held, key: h.finish() }
+    (Rest { mesh: softcore::Mesh { verts, tris: mesh.triangles.clone() }, stuff: made_of(stuff), held }, h.finish())
+}
+
+fn made_of(stuff: SoftStuff) -> Stuff {
+    Stuff { young: stuff.young, poisson: stuff.poisson, density: stuff.density }
 }
 
 /// The scene of the soft parts as they are now, and which bodies it draws. Each is a block of its
@@ -762,6 +838,7 @@ fn bend(mesh: &Mesh, lines: &[Vec<u32>], Due { part, bent, skin, ink, to, .. }: 
 mod tests {
     use cad_values::Vec3;
     use serde_json::{Value, json};
+    use solidcraft_engine::geom::Vec3Geom as _;
 
     use crate::scenario::Harness;
 
@@ -789,6 +866,43 @@ mod tests {
         at.get(at.len() / 2).copied().unwrap_or(Vec3::ZERO)
     }
 
+    fn drawn_by_the_renderer(h: &mut Harness) {
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+    }
+
+    /// A wire between two blocks, made soft from its right-click menu: it is drawn from one anchor to the
+    /// other in place of its body, bows to the side its body does, and goes along when a block moves.
+    #[test]
+    fn a_soft_cable_goes_along_with_what_it_is_tied_to() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (name, x) in [("A", 0), ("B", 60)] {
+            run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+        }
+        run(&mut h, "component.from_bodies", json!({"bodies": ["A", "B"]}));
+        let on = |o: &str, x: i32| json!({"occurrence": o, "point": [x, 5, 5], "direction": [0, 0, if o == "A" { 1 } else { -1 }]});
+        run(&mut h, "route.create", json!({"name": "Wire", "od": 2, "cut_length": 80, "anchors": [on("A", 10), on("B", 60)]}));
+        run(&mut h, "route.body", json!({"route": "Wire", "body_name": "Wire"}));
+        let row = crate::browser_prompts::cable_rows(&h.app, &["A".into(), "Wire".into()]).into_iter().find(|row| row.label == "Make Soft");
+        crate::context_menu::run_item(&mut h.app, &row.expect("a wire can be soft"), egui::Pos2::ZERO);
+        assert!(h.app.session.doc.any_soft());
+        drawn_by_the_renderer(&mut h);
+        let near = |m: &super::Mesh, to: [f64; 3]| m.positions.iter().map(|p| (*p - Vec3::from(to)).length()).fold(f64::INFINITY, f64::min) < 1.2;
+        until(&mut h, "it is drawn between its anchors", |m| near(m, [10.0, 5.0, 5.0]) && near(m, [60.0, 5.0, 5.0]));
+        until(&mut h, "it stands up from them as its body does", |m| m.positions.iter().any(|p| p.z > 20.0));
+        assert_eq!(super::drawn(&h.app).iter().collect::<Vec<_>>(), ["Wire"]);
+        let b = h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with('B')).map(|o| o.id).expect("the block");
+        run(&mut h, "occurrence.move", json!({"occurrence": b, "translate": [-15, 10, 0], "capture": true}));
+        until(&mut h, "it goes along", |m| near(m, [10.0, 5.0, 5.0]) && near(m, [45.0, 15.0, 5.0]) && !near(m, [60.0, 5.0, 5.0]));
+    }
+
     /// A rubber bar held at one end, pulled by the other: the bar itself comes after the pointer, the
     /// design and its history stay as they are, no box is drawn, and let go it swings back.
     #[test]
@@ -807,14 +921,7 @@ mod tests {
         run(&mut h, "soft.set", json!({"component": "Bar", "stiffness": 2}));
         h.call("ui.view", json!({"view": "top"}));
         h.app.cam.distance = 200.0;
-        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
-            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-            depth: None,
-            samples: 1,
-            tess: false,
-            oit: false,
-            edges: false,
-        });
+        drawn_by_the_renderer(&mut h);
         until(&mut h, "the bar is drawn bent", |m| tip(m).x > 50.0);
         let (design, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
         let mut screen = |p: [f64; 3]| {

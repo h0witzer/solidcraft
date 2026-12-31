@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use cad_values::Vec3;
 use serde_json::json;
-use softcore::part::{Lean, Place, STEP};
-use solidcraft_engine::cmd::motion_simulate::forces::{Forces, Mechanism};
+use softcore::part::{Lean, Place, STEP, Soft};
+use solidcraft_engine::cmd::motion_simulate::forces::{Forces, Mechanism, Places};
 use solidcraft_engine::doc::{Document, Mat, SoftHold, apply_point, mat_inverse, soft_places};
 use solidcraft_engine::dynamics::{Give, Quat};
 use solidcraft_engine::{DragPreview, PlayPreview};
@@ -30,26 +30,45 @@ const AHEAD: f64 = 30.0;
 /// Everything is at rest once nothing got further than this (mm) in this many pictures.
 const REST: (f64, u32) = (0.1, 180);
 
+/// Each body's centre of mass and axes.
+type Poses = Arc<Vec<(Vec3, Quat)>>;
+
 /// What a soft part's thread is told to do next.
 pub(super) enum Order {
-    /// Say what it will do in the next step to its holds, were they here after it.
-    Lean(Vec<Place>),
-    /// Go with its holds, then the other parts it touches, to here; and show itself.
-    Follow(Vec<Place>, bool),
+    /// Say what it will do in the next step to the bodies that hold it, were they all here after it.
+    Lean(Poses),
+    /// Go along with the bodies to here; and show itself.
+    Follow(Poses, bool),
 }
 
-/// A soft part's side of the talk: its orders, and what it says it will do, with whether it is calm.
+/// A soft part's side of the talk: its orders, and what it says it will do, with whether it is calm. Where
+/// its holds and the other parts it touches go with the bodies it works out on its own thread.
 pub(super) struct Lead {
+    places: Arc<Places>,
+    holds: Vec<SoftHold>,
+    others: Vec<u64>,
     pub orders: Receiver<Order>,
-    pub answers: Sender<(Lean, bool)>,
+    pub answers: Sender<(Give, bool)>,
+}
+
+impl Lead {
+    pub(super) fn give(&self, soft: &mut Soft, poses: &[(Vec3, Quat)]) -> Give {
+        let at = soft_places(&self.holds, &|id| self.places.at(poses, id));
+        let (bodies, ways) = moved_with(&self.places, poses, &self.holds, &at);
+        give(bodies, &ways, &soft.lean(&at.iter().map(soft_parts::place).collect::<Vec<Place>>(), STEP))
+    }
+
+    pub(super) fn follow(&self, soft: &mut Soft, poses: &[(Vec3, Quat)]) {
+        let at = soft_places(&self.holds, &|id| self.places.at(poses, id));
+        let others = self.others.iter().map(|id| soft_parts::place(&self.places.at(poses, *id)));
+        soft.follow(&at.iter().map(soft_parts::place).chain(others).collect::<Vec<Place>>(), STEP);
+    }
 }
 
 /// The mechanism's side.
 struct Led {
-    holds: Vec<SoftHold>,
-    others: Vec<u64>,
     orders: Sender<Order>,
-    answers: Receiver<(Lean, bool)>,
+    answers: Receiver<(Give, bool)>,
 }
 
 /// The part the pointer has hold of: its placement, the point on it in the placement's coordinates, and
@@ -170,12 +189,12 @@ fn start(app: &mut SolveApp, ctx: &egui::Context) -> Result<Running, String> {
     let mut parts = Vec::new();
     soft_parts::led_by(app, |holds, others| {
         let ((orders, mine), (answers, said)) = (channel(), channel());
-        parts.push(Led { holds: holds.to_vec(), others: others.to_vec(), orders, answers: said });
-        Lead { orders: mine, answers }
+        parts.push(Led { orders, answers: said });
+        Lead { places: mechanism.places.clone(), holds: holds.to_vec(), others: others.to_vec(), orders: mine, answers }
     });
     let told = Arc::new((Mutex::new(Told::default()), Condvar::new()));
     let (mine, ctx) = (told.clone(), ctx.clone());
-    let movable = app.session.doc.occurrences.iter().map(|o| o.id).filter(|id| mechanism.body(*id).is_some()).collect();
+    let movable = app.session.doc.occurrences.iter().map(|o| o.id).filter(|id| mechanism.places.body(*id).is_some()).collect();
     let thread = std::thread::Builder::new().name("forces".into()).spawn(move || {
         if let Err(why) = run(mechanism, &parts, &mine, &ctx) {
             mine.0.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(why);
@@ -236,27 +255,22 @@ fn run(mut m: Mechanism, parts: &[Led], told: &(Mutex<Told>, Condvar), ctx: &egu
 /// One step of everything. Whether every soft part is calm.
 fn step(m: &mut Mechanism, parts: &[Led], hand: Pull, show: bool) -> Result<bool, String> {
     let gone = || "a soft part stopped".to_string();
-    let guess = m.guess();
-    let mut ways = Vec::with_capacity(parts.len());
+    let guess = Arc::new(m.guess());
     for p in parts {
-        let at = soft_places(&p.holds, &|id| m.at(&guess, id));
-        p.orders.send(Order::Lean(at.iter().map(soft_parts::place).collect())).map_err(|_| gone())?;
-        ways.push(moved_with(m, &guess, &p.holds, &at));
+        p.orders.send(Order::Lean(guess.clone())).map_err(|_| gone())?;
     }
     let mut gives = Vec::with_capacity(parts.len() + 1);
     let mut still = true;
-    for (p, (bodies, ways)) in parts.iter().zip(&ways) {
-        let (lean, calm) = p.answers.recv().map_err(|_| gone())?;
+    for p in parts {
+        let (give, calm) = p.answers.recv().map_err(|_| gone())?;
         still &= calm;
-        gives.push(give(*bodies, ways, &lean));
+        gives.push(give);
     }
     gives.extend(hand.and_then(|(part, point, to)| pulled(m, &guess, part, point, to)));
     m.step(&gives)?;
-    let now = m.poses();
+    let now = Arc::new(m.poses());
     for p in parts {
-        let at = soft_places(&p.holds, &|id| m.at(&now, id));
-        let others = p.others.iter().map(|id| soft_parts::place(&m.at(&now, *id)));
-        p.orders.send(Order::Follow(at.iter().map(soft_parts::place).chain(others).collect(), show)).map_err(|_| gone())?;
+        p.orders.send(Order::Follow(now.clone(), show)).map_err(|_| gone())?;
     }
     Ok(still)
 }
@@ -268,8 +282,8 @@ type Ways = [[[Six; 6]; 2]; 2];
 
 /// The two bodies that hold a soft part, and how its holds go with them: a hold that can turn goes
 /// by both.
-fn moved_with(m: &Mechanism, poses: &[(Vec3, Quat)], holds: &[SoftHold], at: &[Mat]) -> ([Option<usize>; 2], Ways) {
-    let of = |i: usize| holds.get(i).and_then(|h| m.body(h.by));
+fn moved_with(places: &Places, poses: &[(Vec3, Quat)], holds: &[SoftHold], at: &[Mat]) -> ([Option<usize>; 2], Ways) {
+    let of = |i: usize| holds.get(i).and_then(|h| places.body(h.by));
     let bodies = [of(0), of(1).filter(|b| of(0) != Some(*b))];
     let mut ways = [[[[0.0; 6]; 6]; 2]; 2];
     // a micron, and as little a turn: far more than rounding, far less than bends anything
@@ -283,9 +297,9 @@ fn moved_with(m: &Mechanism, poses: &[(Vec3, Quat)], holds: &[SoftHold], at: &[M
                 let mut poses = poses.to_vec();
                 if let Some((x, q)) = poses.get_mut(*body) {
                     let axis = [Vec3::X, Vec3::Y, Vec3::Z][dof % 3];
-                    if dof < 3 { *x = *x + axis * by } else { *q = Quat::from_rotation_vector(axis * by).compose(*q) }
+                    if dof < 3 { *x += axis * by } else { *q = Quat::from_rotation_vector(axis * by).compose(*q) }
                 }
-                soft_places(holds, &|id| m.at(&poses, id))
+                soft_places(holds, &|id| places.at(&poses, id))
             };
             let (back, on) = (there(-some), there(some));
             for (e, (a, b)) in back.iter().zip(&on).enumerate().take(at.len().min(2)) {
@@ -332,8 +346,8 @@ fn give(bodies: [Option<usize>; 2], ways: &Ways, lean: &Lean) -> Give {
 /// The pointer's pull on a point of a part: stiff, and slowed as it comes there, so that it follows
 /// and does not swing about it.
 fn pulled(m: &Mechanism, guess: &[(Vec3, Quat)], part: u64, point: Vec3, to: Vec3) -> Option<Give> {
-    let body = m.body(part)?;
-    let [now, then] = [&m.poses()[..], guess].map(|poses| apply_point(&m.at(poses, part), point));
+    let body = m.places.body(part)?;
+    let [now, then] = [&m.poses()[..], guess].map(|poses| apply_point(&m.places.at(poses, part), point));
     let slow = HAND * 0.01;
     let stiff = HAND + slow / STEP;
     let way = to - then;

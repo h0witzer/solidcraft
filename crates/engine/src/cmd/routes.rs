@@ -460,7 +460,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let count = anchors.len();
     let id = s.doc_mut().allocate_id()?;
     let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
-    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od, lengths, section, support: guide, accepted: None });
+    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od, lengths, section, support: guide, accepted: None, soft: None });
     super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })
 }
 
@@ -691,6 +691,7 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         support: guide,
         section,
         accepted,
+        soft: route.soft,
     };
     let reply = RouteEdited { route: updated.id, name: updated.name.clone(), param_warnings: Vec::new() };
     // An identical edit must leave the document shared, or it adds an empty undo step.

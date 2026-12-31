@@ -6476,7 +6476,7 @@ dependencies = [
 [[package]]
 name = "softcore"
 version = "0.1.0"
-source = "git+https://github.com/h0witzer/softcore?rev=c017bb50b240572cb6ee08b467085d516afbe637#c017bb50b240572cb6ee08b467085d516afbe637"
+source = "git+https://github.com/h0witzer/softcore?rev=6dad574ef388eaaa064e99edea7aeef6a1610151#6dad574ef388eaaa064e99edea7aeef6a1610151"
 
 [[package]]
 name = "solidcore"

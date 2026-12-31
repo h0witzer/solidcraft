@@ -788,11 +788,11 @@ fn make_soft_asks_for_a_stiffness_only_when_there_is_none() {
     assert!(h.app.tree.stiffness_prompt.is_none() && bends(&h).is_none());
     pick(&mut h, "Make Soft…");
     press(&mut h, "OK");
-    assert_eq!((h.app.tree.stiffness_prompt, bends(&h)), (None, Some(3.0)));
+    assert_eq!((h.app.tree.stiffness_prompt.clone(), bends(&h)), (None, Some(3.0)));
     pick(&mut h, "Make Stiff");
     assert_eq!((bends(&h), rows(&h)), (None, vec![("soft.set".into(), "Make Soft".into())]));
     pick(&mut h, "Make Soft");
-    assert_eq!((h.app.tree.stiffness_prompt, bends(&h)), (None, Some(3.0)), "nothing is asked");
+    assert_eq!((h.app.tree.stiffness_prompt.clone(), bends(&h)), (None, Some(3.0)), "nothing is asked");
     let labels: Vec<String> = rows(&h).into_iter().map(|(_, label)| label).collect();
     assert_eq!(labels, ["Make Stiff", "Stiffness…"]);
 }

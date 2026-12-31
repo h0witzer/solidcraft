@@ -12110,7 +12110,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         "cable route".hash(&mut h);
         match doc.cable_routes.iter().find(|r| r.id == *route) {
             Some(r) => {
-                serde_json::to_string(r).unwrap_or_default().hash(&mut h);
+                let lies = crate::routes::CableRoute { soft: None, ..r.clone() };
+                serde_json::to_string(&lies).unwrap_or_default().hash(&mut h);
                 reads.paths.extend(r.anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
                 if let Some(support) = &r.support
                     && !support.occurrence.is_empty()

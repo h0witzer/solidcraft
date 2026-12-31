@@ -4659,12 +4659,12 @@ enum WorldScene {
 fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, scene: WorldScene) -> Result<Built, String> {
     let stiff = |state: &std::sync::Arc<solidcraft_engine::doc::ModelState>| {
         // A soft part is drawn bent between what holds it (`viewport::soft_parts`), here too.
-        let soft = |id: u64| preview.doc.components.iter().any(|c| c.id == id && c.bends().is_some());
-        if matches!(scene, WorldScene::PluginRun) || !state.bodies.iter().any(|b| soft(b.component)) {
+        let soft = |b: &solidcraft_engine::doc::ModelBody| preview.doc.is_soft(b);
+        if matches!(scene, WorldScene::PluginRun) || !preview.doc.any_soft() || !state.bodies.iter().any(soft) {
             return state.clone();
         }
         let mut state = (**state).clone();
-        state.bodies.retain(|b| !soft(b.component));
+        state.bodies.retain(|b| !soft(b));
         std::sync::Arc::new(state)
     };
     let (before, after) = (&stiff(&preview.before), &stiff(&preview.after));

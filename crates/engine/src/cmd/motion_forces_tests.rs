@@ -1,5 +1,6 @@
 //! `motion.forces`: the mechanism runs by itself, and the design stays as it is.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -46,8 +47,8 @@ fn a_bar_falls_as_on_paper_and_nothing_of_it_is_saved() {
     s.forces = Some(m.stand());
     let now = value(&run(&mut s, "motion.forces", json!({"on": true})));
     // a bar let go at 60° turns under its weight about its end
-    let fast = 9806.65 * 50.0 / (100f64.powi(2) / 3.0 + 10f64.powi(2) / 12.0) * 60f64.to_radians().sin();
-    let want = 60.0 - (0.5 * fast * (24.0 * STEP).powi(2)).to_degrees();
+    let fast = 9806.65 * 50.0 / (100f64.det_powi(2) / 3.0 + 10f64.det_powi(2) / 12.0) * 60f64.to_radians().det_sin();
+    let want = 60.0 - (0.5 * fast * (24.0 * STEP).det_powi(2)).to_degrees();
     assert!((now - want).abs() < 0.2, "{now} for {want}");
     let off = run(&mut s, "motion.forces", json!({}));
     assert_eq!(off["on"], json!(false));
@@ -63,7 +64,7 @@ fn what_nothing_ties_to_the_ground_stays() {
         m.step(&[]).unwrap();
     }
     let loose = s.doc.occurrences.last().unwrap().id;
-    assert_eq!(m.body(loose), None);
+    assert_eq!(m.places.body(loose), None);
     let moves = m.moves(&m.poses());
     assert_eq!(moves.len(), 1, "the bar alone moved: {:?}", moves.keys());
 }
@@ -86,7 +87,7 @@ fn a_part_only_a_soft_one_holds_can_move() {
     }
     let tip = s.doc.occurrences.last().unwrap().id;
     let fell = -0.5 * 9806.65 * 0.01;
-    assert!((m.at(&m.poses(), tip)[3][2] - fell).abs() < 0.5, "{:?}", m.at(&m.poses(), tip));
+    assert!((m.places.at(&m.poses(), tip)[3][2] - fell).abs() < 0.5, "{:?}", m.places.at(&m.poses(), tip));
 }
 
 #[test]
