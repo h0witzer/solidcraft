@@ -236,3 +236,80 @@ fn a_damped_hinge_comes_to_rest() {
         assert!(speed < 5.0 && (damping > 1e8 || (at(&live, 0).z + 100.0).abs() < 0.1));
     }
 }
+
+/// A hand on a point of a body (its own axes, from its centre of mass), as the window's pointer pulls,
+/// as if what it goes to were `lead` mm ahead at most.
+fn hand(live: &Live, body: usize, point: Vec3, to: Vec3, lead: f64) -> Give {
+    let near = |way: Vec3| way * (lead / way.len().max(1e-9)).min(1.0);
+    let (stiff, slow) = (1e6, 1e6 * 0.01 / STEP);
+    let [now, then] = [live.poses(), live.guess()].map(|p| p.get(body).copied().unwrap_or((Vec3::ZERO, Quat::IDENTITY)));
+    let of = |p: (Vec3, Quat)| p.0 + p.1.to_mat3().mul_vec(point);
+    let (arm, f) = (of(then) - then.0, near(to - of(then)) * stiff - (of(then) - of(now)) * slow);
+    let t = arm.cross(f);
+    let ways = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::X.cross(arm), Vec3::Y.cross(arm), Vec3::Z.cross(arm)];
+    let none = [[0.0; 6]; 6];
+    Give {
+        bodies: [Some(body), None],
+        force: [[f.x, f.y, f.z, t.x, t.y, t.z], [0.0; 6]],
+        stiff: [[ways.map(|a| ways.map(|b| (stiff + slow) * a.dot(b))), none], [none; 2]],
+    }
+}
+
+/// An arm of three bars with limits, the last turning across the others, yanked to anywhere within 900 mm
+/// five times in two thirds of a second and let go, over and over: its joints hold in every step, also
+/// under a hand without a limit, of a thousand newtons for every millimeter.
+#[test]
+fn an_arm_yanked_about_stays_together() {
+    let length = 200.0;
+    let half = Vec3::new(length / 2.0, 0.0, 0.0);
+    let link = |i: usize, mass: f64| {
+        Body::at_rest(mass, Vec3::new(0.02, 1.0, 1.0) * (mass * length * length / 12.0), half + Vec3::new(length * i as f64, 0.0, 0.0))
+    };
+    let hinge = |i: usize, z: Vec3| Joint {
+        kind: JointKind::Revolute,
+        a: if i == 0 { Marker::ground(Vec3::ZERO, z, Vec3::X) } else { Marker::new(Some(i - 1), half, z, Vec3::X) },
+        b: Marker::new(Some(i), half * -1.0, z, Vec3::X),
+    };
+    let stop = |joint: usize, by: f64| Stop { at: Coord { joint, dof: 0 }, lower: -by, upper: by };
+    let model = Model {
+        bodies: vec![link(0, 1.5), link(1, 0.8), link(2, 0.1)],
+        joints: vec![hinge(0, Vec3::Y), hinge(1, Vec3::Y), hinge(2, Vec3::Z)],
+        stops: vec![stop(0, 1.2), stop(1, 1.6), stop(2, 0.8)],
+        gravity: down(),
+        ..Model::default()
+    };
+    for (seed, lead) in (1u64..=24).zip([30.0, 1e9].into_iter().cycle()) {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut any = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut live = ok(Live::new(&model, STEP));
+        let (mut who, mut from, mut to) = (0, Vec3::ZERO, Vec3::ZERO);
+        let point = Vec3::new(40.0, 10.0, 0.0);
+        let (mut apart, mut fast) = (0.0f64, 0.0f64);
+        for k in 0..(6.0 / STEP) as usize {
+            let phase = k % 1920;
+            if phase == 0 {
+                who = (any() * 3.0) as usize;
+                from = live.poses().get(who).map_or(Vec3::ZERO, |p| p.0 + p.1.to_mat3().mul_vec(point));
+            }
+            if phase < 640 && phase % 128 == 0 {
+                let (u, v, r) = (any() * TAU, any() * 2.0 - 1.0, 900.0 * any());
+                let c = (1.0 - v * v).sqrt();
+                to = from + Vec3::new(c * u.cos(), c * u.sin(), v) * r;
+            }
+            let gives: Vec<Give> = (phase < 640).then(|| hand(&live, who, point, to, lead)).into_iter().collect();
+            ok(live.step(&gives));
+            let poses = live.poses();
+            let end = |i: usize, s: f64| poses.get(i).map_or(Vec3::ZERO, |p| p.0 + p.1.to_mat3().mul_vec(half * s));
+            let gap = (0..3).map(|i| end(i, -1.0).dist(if i == 0 { Vec3::ZERO } else { end(i - 1, 1.0) })).fold(0.0, f64::max);
+            let v = live.speeds().iter().map(|s| s.0.len()).fold(0.0, f64::max);
+            (apart, fast) = (apart.max(gap), fast.max(v));
+        }
+        println!("{seed}: joints {apart:.1e} mm apart at most, fastest {:.1} m/s", fast * 1e-3);
+        assert!(apart < 1e-3 && fast < if lead < 1e3 { 5e4 } else { 5e5 }, "run {seed}, lead {lead}");
+    }
+}

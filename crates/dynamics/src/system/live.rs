@@ -21,6 +21,8 @@ use crate::linalg::PsdFactor;
 
 /// The joint error a step ends with (mm, or radians times mm).
 const HELD: f64 = 1e-7;
+/// The most a step may be off to be taken at all.
+const NEAR: f64 = 1e-4;
 /// Rounds a step takes at most to bring the joints together.
 const ROUNDS: usize = 12;
 /// Times a step takes up or lets go of stops at most.
@@ -272,6 +274,19 @@ impl Live {
         Some((Heavy { together }, push))
     }
 
+    /// What pushes the bodies off their own way when that way is to stay where they are.
+    fn stopped(&self, push: &[Six]) -> Vec<Six> {
+        let (s, falls) = (&self.system, self.rule().0);
+        let kin = s.kinematics(&self.guess);
+        let mut push = push.to_vec();
+        for (i, ((b, k), p)) in s.bodies.iter().zip(&kin).zip(&mut push).enumerate() {
+            let (x, t) = halves(self.moved(&self.guess, i));
+            let turned = k.rot.mul(&b.inertia).mul(&k.rot.transpose()).mul_vec(t);
+            more(p, &six(x * b.mass, turned), -1.0 / falls);
+        }
+        push
+    }
+
     /// How fast body `i` would go after the step on its own.
     fn on_course(&self, i: usize) -> Option<Six> {
         self.speed_after(i, &self.moved(&self.guess, i))
@@ -306,62 +321,57 @@ impl Live {
         rows
     }
 
-    /// Runs one step with what gives way between the bodies, asked for at [`Live::guess`]. On an error
-    /// it stays where it was.
-    pub fn step(&mut self, gives: &[Give]) -> Result<()> {
-        let singular = DynamicsError::Singular { time: self.time };
-        let n = self.system.bodies.len();
-        let (heavy, push) = self.heavy(gives).ok_or(singular.clone())?;
-        let free = heavy.moves(&push).ok_or(singular.clone())?;
-        let put = |d: &[Six]| -> Result<Vec<f64>> {
-            let mut y = self.guess.clone();
-            for (i, d) in d.iter().enumerate() {
-                Live::put(&mut y, &self.guess, i, *d)?;
-            }
-            Ok(y)
-        };
+    /// Where every body is after the step and the stops held against then: `free` is where they would
+    /// go but for the joints, from [`Live::guess`]. It is looked for from `start`, and is nothing when the
+    /// joints cannot be brought together from there.
+    fn joined(&self, heavy: &Heavy, free: &[Six], start: &[Six]) -> Option<(Vec<f64>, BTreeSet<(usize, bool)>)> {
         let mut against = self.against.clone();
-        let mut left = 0;
-        let end = loop {
-            let mut d = free.clone();
-            let mut y = put(&d)?;
-            let mut rows = self.holding(&y, &against);
-            // what each equation's multiplier does to every body
-            let mut ways: Vec<Vec<Six>> = Vec::with_capacity(rows.len());
-            for r in &rows {
-                let mut f = vec![[0.0; 6]; n];
-                r.blocks().for_each(|(i, l, a)| {
-                    if let Some(f) = f.get_mut(*i) {
-                        more(f, &six(*l, *a), 1.0);
-                    }
-                });
-                ways.push(heavy.moves(&f).ok_or(singular.clone())?);
-            }
-            let mut s = Sym::zeros(rows.len());
-            for (r, row) in rows.iter().enumerate() {
-                for (c, way) in ways.iter().enumerate() {
-                    let sum: f64 = row.blocks().filter_map(|(i, l, a)| way.get(*i).map(|w| halves(*w)).map(|(x, t)| l.dot(x) + a.dot(t))).sum();
-                    s.set(r, c, s.get(r, c) + 0.5 * sum);
-                    s.set(c, r, s.get(c, r) + 0.5 * sum);
+        // where they are now the joints hold, which says nothing of where they go
+        let stands = start != free;
+        for change in 1.. {
+            let mut d = start.to_vec();
+            let mut y = self.guess.clone();
+            // the equations as they were when last taken, what each one's multiplier does to every body,
+            // and the multipliers
+            let mut taken: Option<(Vec<Row>, Vec<Vec<Six>>, PsdFactor)> = None;
+            let mut pushed: Vec<f64> = Vec::new();
+            let mut last = f64::INFINITY;
+            for round in 0..=ROUNDS {
+                for (i, d) in d.iter().enumerate() {
+                    Live::put(&mut y, &self.guess, i, *d).ok()?;
                 }
-            }
-            let factor = PsdFactor::new(s, RANK_TOL).ok_or(singular.clone())?;
-            let mut pushed = vec![0.0; rows.len()];
-            for _ in 0..ROUNDS {
+                let rows = self.holding(&y, &against);
+                let off = rows.iter().map(|r| r.phi.abs()).fold(0.0, f64::max);
+                if (off < HELD && (round > 0 || !stands)) || round == ROUNDS {
+                    last = off;
+                    break;
+                }
                 let phi: Vec<f64> = rows.iter().map(|r| r.phi).collect();
-                if phi.iter().all(|p| p.abs() < HELD) {
-                    break;
+                // the first ones do for a small move; after a large one the joints point elsewhere
+                if taken.as_ref().is_none_or(|t| t.0.len() != rows.len()) || !(off < 0.1 * last) {
+                    taken = Some(self.pushes(heavy, rows)?);
                 }
-                let more_push = factor.solve(&phi).ok_or(singular.clone())?;
-                for ((p, m), way) in pushed.iter_mut().zip(&more_push).zip(&ways) {
-                    *p += m;
-                    d.iter_mut().zip(way).for_each(|(d, w)| more(d, w, -m));
+                last = off;
+                let (rows, ways, factor) = taken.as_ref()?;
+                // how far off they are where the bodies go on their own, as the equations are taken
+                let away = |r: &Row| -> f64 {
+                    r.blocks()
+                        .filter_map(|(i, l, a)| Some((free.get(*i)?, d.get(*i)?, l, a)))
+                        .map(|(f, d, l, a)| {
+                            let (x, t) = halves(std::array::from_fn(|k| f.get(k).zip(d.get(k)).map_or(0.0, |(f, d)| f - d)));
+                            l.dot(x) + a.dot(t)
+                        })
+                        .sum()
+                };
+                let off: Vec<f64> = rows.iter().zip(&phi).map(|(r, phi)| phi + away(r)).collect();
+                pushed = factor.solve(&off)?;
+                d = free.to_vec();
+                for (p, way) in pushed.iter().zip(ways) {
+                    d.iter_mut().zip(way).for_each(|(d, w)| more(d, w, -p));
                 }
-                y = put(&d)?;
-                rows = self.holding(&y, &against);
-                if rows.len() != pushed.len() {
-                    break;
-                }
+            }
+            if !(last < NEAR) {
+                return None;
             }
             // A stop only pushes: one that would hold its value back lets go, and one a value went
             // past takes hold.
@@ -383,17 +393,60 @@ impl Live {
                     next.insert((k, false));
                 }
             }
-            left += 1;
-            if left >= CHANGES || (!some_let_go && next == against) {
-                break y;
+            if change >= CHANGES || (!some_let_go && next == against) {
+                return Some((y, against));
             }
             against = next;
-        };
+        }
+        None
+    }
+
+    /// What a multiplier of each equation does to every body, and what all of them do to each other.
+    fn pushes(&self, heavy: &Heavy, rows: Vec<Row>) -> Option<(Vec<Row>, Vec<Vec<Six>>, PsdFactor)> {
+        let n = self.system.bodies.len();
+        let mut ways: Vec<Vec<Six>> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut f = vec![[0.0; 6]; n];
+            r.blocks().for_each(|(i, l, a)| {
+                if let Some(f) = f.get_mut(*i) {
+                    more(f, &six(*l, *a), 1.0);
+                }
+            });
+            ways.push(heavy.moves(&f)?);
+        }
+        let mut s = Sym::zeros(rows.len());
+        for (r, row) in rows.iter().enumerate() {
+            for (c, way) in ways.iter().enumerate() {
+                let sum: f64 = row.blocks().filter_map(|(i, l, a)| way.get(*i).map(|w| halves(*w)).map(|(x, t)| l.dot(x) + a.dot(t))).sum();
+                s.set(r, c, s.get(r, c) + 0.5 * sum);
+                s.set(c, r, s.get(c, r) + 0.5 * sum);
+            }
+        }
+        let factor = PsdFactor::new(s, RANK_TOL)?;
+        Some((rows, ways, factor))
+    }
+
+    /// Runs one step with what gives way between the bodies, asked for at [`Live::guess`]. When they go
+    /// too fast for their joints to be held they lose their way: they stand still for the step but for what pushes
+    /// them now. On an error it stays where it was.
+    pub fn step(&mut self, gives: &[Give]) -> Result<()> {
+        let singular = DynamicsError::Singular { time: self.time };
+        let n = self.system.bodies.len();
+        let (heavy, push) = self.heavy(gives).ok_or(singular.clone())?;
+        let free = heavy.moves(&push).ok_or(singular.clone())?;
+        let mut done = self.joined(&heavy, &free, &free);
+        let lost = done.is_none();
+        if lost {
+            let back: Vec<Six> = (0..n).map(|i| self.moved(&self.guess, i).map(|d| -d)).collect();
+            done = heavy.moves(&self.stopped(&push)).and_then(|free| self.joined(&heavy, &free, &back));
+        }
+        // where it was, its joints held
+        let (end, against) = done.unwrap_or_else(|| (self.y.clone(), self.against.clone()));
         if !end.iter().all(|x| x.is_finite() && x.abs() < MAX_MAGNITUDE) {
             return Err(DynamicsError::Diverged { time: self.time });
         }
         // Stopped short, it goes on from its speed alone.
-        let knocked = against.iter().any(|a| !self.against.contains(a));
+        let knocked = lost || against.iter().any(|a| !self.against.contains(a));
         let moved: Vec<Six> = (0..n).map(|i| self.moved(&end, i)).collect();
         let speeds: Vec<Six> = (0..n).map(|i| six(v3(&self.y, i * STRIDE + 7), v3(&self.y, i * STRIDE + 10))).collect();
         let mut y = end;
