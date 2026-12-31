@@ -3587,6 +3587,7 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
         || crate::occurrence_drag::active(app)
         || crate::occurrence_rotate::active(app)
         || crate::joint_drag::cancellable(app)
+        || crate::viewport::soft_parts::pulling(app)
         || app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_some())
 }
 
@@ -3618,6 +3619,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         || crate::occurrence_drag::cancel(app)
         || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
+        || crate::viewport::soft_parts::let_go(app)
         || crate::browser_canvas::cancel_drag(app)
         // While an apply computes, Esc ends that instead (#14205).
         || (app.applying.is_none() && app.dialog.as_mut().is_some_and(crate::dialog_drag_undo::cancel_pull))

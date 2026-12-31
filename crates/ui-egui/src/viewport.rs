@@ -10863,6 +10863,7 @@ fn picks_joint_glyphs(app: &SolveApp) -> bool {
         && !crate::render_workspace::active(app)
         && !crate::joint_handles::visible(app)
         && !crate::joint_drag::active(app)
+        && !soft_parts::pulling(app)
 }
 
 /// A sketch annotation under either a left-click or a context-menu click. Dimension text
@@ -14485,6 +14486,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.viewport.boxsel.is_none()
             && !sketch_dragging(app)
             && !crate::joint_drag::active(app)
+            && !soft_parts::pulling(app)
             && !crate::dialogs_motion::playing(app)
             && !joint_motions::playing_preview(app)
             && !joint_handle_pointer
@@ -16299,6 +16301,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::joint_handles::start_drag(app, &proj, a)
             && !crate::feature_dims::drag_start(app, &proj, a)
             && !crate::plane_resize::drag_start(app, &proj, a)
+            // A soft part is pulled itself, not what its joints hold it to.
+            && !soft_parts::start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
             && !crate::occurrence_drag::refuse(app, &proj, a)
@@ -16326,6 +16330,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             if crate::joint_handles::active(app) {
                 // Captured handle motion is handled below, including the release frame.
+            } else if soft_parts::pulling(app) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                soft_parts::pull_to(app, &proj, p);
             } else if crate::joint_drag::active(app) {
                 crate::joint_drag::to(app, &proj, p);
                 // A frame that stopped short of the pointer on its contact checks: the next goes on
@@ -16356,6 +16363,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if crate::joint_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::joint_drag::end(app);
+    }
+    if resp.drag_stopped() || !primary_down {
+        soft_parts::let_go(app);
     }
     // A drag whose release never came (focus lost, a tool or dialog took over) ends where it is.
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
@@ -16415,6 +16425,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && mode.is_none()
         && app.viewport.point_drag.is_none()
         && !crate::joint_drag::active(app)
+        && !soft_parts::pulling(app)
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
         && !canvas_dragging
@@ -18085,6 +18096,7 @@ impl QuietMotion {
             || !app.viewport.woken.points.is_empty()
             || crate::select_other::is_open(app)
             || crate::joint_drag::active(app)
+            || soft_parts::pulling(app)
             || crate::joint_handles::active(app)
             || crate::occurrence_drag::active(app)
             || crate::occurrence_rotate::active(app)

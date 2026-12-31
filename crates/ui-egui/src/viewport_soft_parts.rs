@@ -5,7 +5,8 @@
 //! drawn straight until then), and runs it there. Every frame tells that thread where the joints
 //! have what holds the part: in the design, or in the frame of a joint drag, a drive or a study
 //! shown now (`Session::drag_moves`). The bent mesh it gives back goes to the renderer's one
-//! moving layer. A part that has come to rest costs nothing until something that holds it moves.
+//! moving layer. A part that has come to rest costs nothing until something that holds it moves, or the
+//! pointer takes hold of it and pulls ([`start`]).
 //! The stiff parts in a contact set with it go to the thread as their own meshes: it gives way to them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -20,8 +21,9 @@ use softcore::part::{Cannot, Place, Soft, Straight, Stuff};
 use softcore::{Quat, Solid, V3};
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, SoftHold, SoftStuff, SoftTurns, mat_inverse, mat_mul};
 use solidcraft_engine::geom::{Aabb3, Mesh};
+use solidcraft_viewport::vec::Vec3Ops;
 
-use super::{GpuScene, SolveApp, c4, look_color};
+use super::{GpuScene, Pos2, Proj, SolveApp, c4, look_color};
 use crate::gpu::{BlockBuilder, BlockBytes, MovingLayer, PaletteIndex, SceneBlock, SceneSlot};
 
 /// The cubes a part is measured with: some ten seconds for a coil spring, within a sixth of its
@@ -67,10 +69,14 @@ struct Bent {
 #[derive(Default)]
 struct Told {
     to: Vec<Place>,
+    hand: Hand,
     ended: bool,
     part: Option<Result<Arc<Straight>, Cannot>>,
     bent: Option<Arc<Bent>>,
 }
+
+/// The vertex of a bent mesh the pointer has hold of, and where it pulls it.
+type Hand = Option<(usize, V3)>;
 
 /// A part's own thread. It ends with this.
 struct Runner {
@@ -102,6 +108,12 @@ impl Runner {
             self.told.1.notify_all();
         }
     }
+
+    /// Tell the thread what the pointer does with the part.
+    fn pull(&self, hand: Hand) {
+        self.told(|t| t.hand = hand);
+        self.told.1.notify_all();
+    }
 }
 
 fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar), ctx: &egui::Context) {
@@ -116,9 +128,9 @@ fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar
     let mut soft = Soft::among(part, first, &holds, &around.others.iter().map(solid).collect::<Vec<_>>());
     let (mut serial, mut last, mut shown) = (0, Instant::now(), false);
     loop {
-        let (to, ended) = {
+        let (to, hand, ended) = {
             let t = lock();
-            (t.to.clone(), t.ended)
+            (t.to.clone(), t.hand, t.ended)
         };
         if ended {
             return;
@@ -126,6 +138,7 @@ fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar
         let start = Instant::now();
         let gone = start.duration_since(last).as_secs_f32().clamp(1.0 / 120.0, 1.0 / 30.0);
         last = start;
+        soft.pull(hand);
         let moves = soft.go(&to, gone);
         // The way from straight to where its joints hold it is not shown.
         if !shown && moves && soft.behind(&to) {
@@ -146,7 +159,7 @@ fn run(rest: &Rest, around: &Around, known: &Known, told: &(Mutex<Told>, Condvar
             }
         } else {
             let t = lock();
-            let _unused = told.1.wait_while(t, |t| t.to == to && !t.ended);
+            let _unused = told.1.wait_while(t, |t| t.to == to && t.hand == hand && !t.ended);
             last = Instant::now().checked_sub(Duration::from_millis(16)).unwrap_or(last);
         }
     }
@@ -182,12 +195,84 @@ pub(crate) struct SoftParts {
     of: Option<(Arc<Document>, Arc<ModelState>)>,
     live: BTreeMap<u64, Live>,
     known: Vec<(u64, Known)>,
+    pulled: Option<Pulled>,
     /// The bodies drawn bent this frame, which the model scene leaves out.
     drawn: BTreeSet<String>,
     /// What the scene in the slot was built from.
     built: u64,
     key: u64,
     slot: SceneSlot,
+}
+
+/// The soft part the pointer has hold of: its placement, the vertex of its bent mesh, where the pointer
+/// was then at its depth and the vertex from there, and the way the view looked: the pointer moves it
+/// across that.
+#[derive(Clone, Copy)]
+struct Pulled {
+    occurrence: u64,
+    vertex: usize,
+    at: Vec3,
+    off: Vec3,
+    normal: Vec3,
+}
+
+/// How far beside a soft part it can still be taken hold of (points): a coil spring is mostly gaps.
+const REACH: f32 = 6.0;
+
+/// Take hold of the soft part under `p`, or right beside it and not behind what is there: it bends
+/// after the pointer and swings back once let go. The joints and the design stay as they are, for a
+/// soft part moves nothing. False where no soft part is drawn there.
+pub(crate) fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    if app.viewport.soft_parts.drawn.is_empty() || !crate::drag_scope::moves_parts(app) {
+        return false;
+    }
+    let (eye, way) = proj.ray(p);
+    let under = crate::occurrence_drag::grabbed_face(app, proj, p);
+    let deep = |at: &Vec3| (*at - eye).dot(way);
+    let front = under.as_ref().map_or(f64::INFINITY, |(_, at)| deep(at));
+    let beside = (0..8).map(|k| p + REACH * egui::Vec2::angled(k as f32 * std::f32::consts::FRAC_PI_4));
+    let soft = under.filter(|(body, _)| draws(app, body)).or_else(|| {
+        beside.filter_map(|q| crate::occurrence_drag::grabbed_face(app, proj, q)).find(|(body, at)| draws(app, body) && deep(at) < front)
+    });
+    let Some((body, at)) = soft else { return false };
+    let from = |v: &V3| (*v - meters(at)).len();
+    let live = &app.viewport.soft_parts.live;
+    let nearest = live.iter().find(|(_, l)| l.body == body).and_then(|(id, l)| {
+        let bent = l.runner.told(|t| t.bent.clone())?;
+        let (vertex, _) = bent.verts.iter().enumerate().min_by(|a, b| from(a.1).total_cmp(&from(b.1)))?;
+        Some((*id, vertex, millimeters(bent.verts.get(vertex)?)))
+    });
+    let Some((occurrence, vertex, from)) = nearest else { return false };
+    let at = eye + way * deep(&at);
+    app.viewport.hover = None;
+    app.viewport.soft_parts.pulled = Some(Pulled { occurrence, vertex, at, off: from - at, normal: way });
+    true
+}
+
+/// Whether the pointer has hold of a soft part.
+pub(crate) fn pulling(app: &SolveApp) -> bool {
+    app.viewport.soft_parts.pulled.is_some()
+}
+
+/// The pointer is at `p`: the part it has hold of comes after it.
+pub(crate) fn pull_to(app: &SolveApp, proj: &Proj, p: Pos2) {
+    let s = &app.viewport.soft_parts;
+    let Some((h, l)) = s.pulled.and_then(|h| Some((h, s.live.get(&h.occurrence)?))) else { return };
+    let (o, way) = proj.ray(p);
+    let to = o + way * ((h.at - o).dot(h.normal) / way.dot(h.normal));
+    if to.is_finite() {
+        l.runner.pull(Some((h.vertex, meters(to + h.off))));
+    }
+}
+
+/// Let go of the soft part the pointer has hold of. False when there is none.
+pub(crate) fn let_go(app: &mut SolveApp) -> bool {
+    let s = &mut app.viewport.soft_parts;
+    let Some(h) = s.pulled.take() else { return false };
+    if let Some(l) = s.live.get(&h.occurrence) {
+        l.runner.pull(None);
+    }
+    true
 }
 
 /// Body `name` is drawn bent, not from the model scene.
@@ -610,4 +695,90 @@ fn bend(mesh: &Mesh, lines: &[Vec<u32>], Due { part, bent, skin, ink, to, .. }: 
         }
     }
     block.freeze_sharing(skin.verts.iter().map(|(i, c)| (at(*i), out(*i), *c)), &skin.corners)
+}
+
+#[cfg(test)]
+mod tests {
+    use cad_values::Vec3;
+    use serde_json::{Value, json};
+
+    use crate::scenario::Harness;
+
+    fn run(h: &mut Harness, id: &str, p: Value) {
+        crate::test_support::run_around_assemble(&mut h.app, id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    }
+
+    /// Frames until `is` holds of the bent mesh of the one soft part, a minute at most.
+    fn until(h: &mut Harness, what: &str, is: impl Fn(&super::Mesh) -> bool) {
+        for _ in 0..1200 {
+            h.frames(1);
+            let name = super::drawn(&h.app).iter().next().cloned();
+            if name.and_then(|name| super::mesh(&h.app, &name)).is_some_and(|m| is(&m)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{what}: not in a minute");
+    }
+
+    /// The far end of the bar, seen from the top.
+    fn tip(m: &super::Mesh) -> Vec3 {
+        let mut at = m.positions.iter().copied().filter(|p| p.x > 50.0).collect::<Vec<_>>();
+        at.sort_by(|a, b| a.y.total_cmp(&b.y));
+        at.get(at.len() / 2).copied().unwrap_or(Vec3::ZERO)
+    }
+
+    /// A rubber bar held at one end, pulled by the other: the bar itself comes after the pointer, the
+    /// design and its history stay as they are, no box is drawn, and let go it swings back.
+    #[test]
+    fn a_soft_part_is_pulled_itself_and_goes_back_once_let_go() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (name, corner, length) in [("Base", [-10, -4, 0], 10), ("Bar", [0, -4, 0], 60)] {
+            run(&mut h, "component.activate", json!({"component": "root"}));
+            run(&mut h, "component.create", json!({"name": name}));
+            run(&mut h, "solid.box", json!({"length": length, "width": 8, "height": 8, "corner": corner}));
+        }
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "occurrence.ground", json!({"occurrence": "Base", "grounded": true}));
+        let on = |o: &str| json!({"occurrence": o, "face": [0, 0, 4]});
+        run(&mut h, "joint.create", json!({"type": "rigid", "a": on("Base"), "b": on("Bar"), "name": "Bar on the base"}));
+        run(&mut h, "soft.set", json!({"component": "Bar", "stiffness": 2}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.distance = 200.0;
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        until(&mut h, "the bar is drawn bent", |m| tip(m).x > 50.0);
+        let (design, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let mut screen = |p: [f64; 3]| {
+            let [x, y] = h.at(&json!({"world": p})).expect("on screen");
+            egui::pos2(x as f32, y as f32)
+        };
+        let (a, b) = (screen([50.0, 0.0, 8.0]), screen([50.0, 25.0, 8.0]));
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton {
+            pos: a,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
+        until(&mut h, "the bar comes after the pointer", |m| tip(m).y > 10.0);
+        assert!(super::pulling(&h.app) && h.app.viewport.joint_drag.is_none() && h.app.viewport.boxsel.is_none(), "the bar is pulled, nothing else");
+        h.app.synthetic.push(egui::Event::PointerButton {
+            pos: b,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        until(&mut h, "the bar goes back", |m| tip(m).y.abs() < 1.0);
+        assert!(!super::pulling(&h.app));
+        assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc) && h.app.session.undo.len() == undo, "the design is as it was");
+    }
 }
