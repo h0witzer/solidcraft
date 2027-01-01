@@ -22,12 +22,7 @@ fn at(live: &Live, i: usize) -> Vec3 {
 }
 /// One step on the floor, with what else `gives`.
 fn go(live: &mut Live, floor: &mut Floor, more: Option<Give>) {
-    if floor.lands(live) {
-        ok(live.knock());
-    }
-    let mut gives = floor.gives(live);
-    gives.extend(more);
-    ok(live.step(&gives));
+    ok(live.step_on(floor, more.as_slice()));
 }
 /// A box's eight corners about its middle.
 fn eight(x: f64, y: f64, z: f64) -> Vec<Vec3> {
@@ -131,13 +126,10 @@ fn walker() -> (Live, Floor) {
             above = (i, top * -1.0);
         }
     }
-    let (mass, long) = (0.68, 230.0);
-    let stiffness = mass * G * long / 0.07;
-    let damping = 0.2 * stiffness;
+    let mut live = ok(Live::new(&model, STEP));
     for joint in 0..model.joints.len() {
-        model.forces.push(Force::JointSpring { at: Coord::new(joint, 0), stiffness, damping, rest: 0.0 });
+        ok(live.hold(Coord::new(joint, 0), 0.68 * G * 230.0, 0.2));
     }
-    let live = ok(Live::new(&model, STEP));
     let floor = Floor::new(&live, 0.0, 0.7, parts);
     (live, floor)
 }
@@ -156,11 +148,11 @@ fn a_body_stands_on_held_legs() {
     };
     let (stood, clear) = run(&mut live, &mut floor, 5.0, Vec3::ZERO);
     println!("stands at {stood:?}, {clear:.3} mm");
-    assert!((stood - Vec3::new(0.0, 0.0, 215.0)).len() < 3.0 && clear > -0.1, "{stood:?} {clear}");
+    assert!((stood - Vec3::new(0.0, 0.0, 215.0)).len() < 0.001 && clear > -0.001, "what holds does not sag: {stood:?} {clear}");
     let (pushed, _) = run(&mut live, &mut floor, 0.3, Vec3::new(600.0, 0.0, 0.0));
-    let (back, clear) = run(&mut live, &mut floor, 5.0, Vec3::ZERO);
+    let (back, clear) = run(&mut live, &mut floor, 1.0, Vec3::ZERO);
     println!("pushed to {pushed:?}, back at {back:?}, {clear:.3} mm");
-    assert!(pushed.x > 0.1 && pushed.x < 5.0 && (back - stood).len() < 3.0, "{pushed:?} {back:?}");
+    assert!((pushed - stood).len() < 0.01 && (back - stood).len() < 0.001, "{pushed:?} {back:?}");
     // off its feet: it falls and lies there
     run(&mut live, &mut floor, 0.3, Vec3::new(20_000.0, 9000.0, 4000.0));
     let (lies, clear) = run(&mut live, &mut floor, 6.0, Vec3::ZERO);
@@ -168,7 +160,7 @@ fn a_body_stands_on_held_legs() {
     println!("thrown: lies at {lies:?}, {clear:.3} mm, {fast:.3} mm/s; {:?}", live.values());
     assert!(lies.z < 150.0 && clear > -0.5 && fast < 1.0);
     // and set back to half a turn of one knee it goes there
-    live.rest(1, TAU / 12.0);
+    live.hold_to(1, &[TAU / 12.0]);
     run(&mut live, &mut floor, 3.0, Vec3::ZERO);
     let knee = live.values().get(1).and_then(|v| v.first().copied()).unwrap_or(f64::NAN);
     assert!((knee - TAU / 12.0).abs() < 0.05, "{knee}");
@@ -220,8 +212,8 @@ fn a_standing_body_yanked_about_comes_to_rest() {
             let way = to - then;
             let f = way * (HAND * (30.0 / way.len().max(1e-9)).min(1.0)) - (then - now) * (slow / STEP);
             let mut pull = Give { bodies: [Some(part), None], force: [[f.x, f.y, f.z, 0.0, 0.0, 0.0], [0.0; 6]], stiff: [[[[0.0; 6]; 6]; 2]; 2] };
-            for i in 0..3 {
-                pull.stiff[0][0][i][i] = HAND + slow / STEP;
+            for (i, row) in pull.stiff[0][0].iter_mut().enumerate().take(3) {
+                row[i] = HAND + slow / STEP;
             }
             go(&mut live, &mut floor, (t < 2.5).then_some(pull));
             let speeds = live.speeds().iter().map(|v| v.0.len()).fold(0.0, f64::max);

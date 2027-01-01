@@ -46,6 +46,7 @@ pub(crate) use endstops::StopPush;
 use endstops::{STOP_STRIDE, StopConst};
 pub use live::Give;
 pub use live::Live;
+pub(crate) use live::SINKS;
 
 /// Numbers per body in the flat state: x (3), q (4), v (3), ω (3).
 pub(crate) const STRIDE: usize = 13;
@@ -98,9 +99,9 @@ struct JointConst {
 
 /// A body's kinematics at one state.
 #[derive(Clone, Copy)]
-struct Kin {
-    x: Vec3,
-    rot: Mat3,
+pub(crate) struct Kin {
+    pub(crate) x: Vec3,
+    pub(crate) rot: Mat3,
     v: Vec3,
     w: Vec3,
 }
@@ -450,6 +451,20 @@ impl System {
             }
             CoordKind::Along(k) => dot2_row(&a, a.axes.get(k).copied().unwrap_or(az), &b),
         }
+    }
+
+    /// How ball joint `joint`'s second side is turned from its first, in the first one's axes.
+    fn ball(&self, kin: &[Kin], joint: usize) -> Option<Quat> {
+        let j = self.joints.get(joint)?;
+        let [a, b] = [&j.a, &j.b].map(|m| Self::kin_of(kin, m.body).rot.mul(&m.axes));
+        Quat::from_mat3(&a.transpose().mul(&b))
+    }
+
+    /// How that turns about one of the first one's axes, `phi` of it.
+    fn ball_row(&self, kin: &[Kin], joint: usize, axis: usize, phi: f64) -> Option<Row> {
+        let j = self.joints.get(joint)?;
+        let about = *Self::marker_world(kin, &j.a).axes.get(axis)?;
+        Some(Row::new(j.a.body.map(|i| (i, Vec3::ZERO, -about)), j.b.body.map(|i| (i, Vec3::ZERO, about)), phi, 0.0))
     }
 
     /// Unit quaternions again after a step.

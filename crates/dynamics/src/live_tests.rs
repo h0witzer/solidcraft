@@ -314,3 +314,111 @@ fn an_arm_yanked_about_stays_together() {
         assert!(apart < 1e-3 && fast < if lead < 1e3 { 5e4 } else { 5e5 }, "run {seed}, lead {lead}");
     }
 }
+
+/// A level arm on a joint of each kind that holds, heavier or lighter: it stays level under its weight, gives way
+/// to a hand that pulls it down and to twice what it holds, and let go it comes back without going past.
+#[test]
+fn a_joint_that_holds_stands_gives_way_and_comes_back() {
+    for (kind, dof) in [(JointKind::Revolute, 0), (JointKind::Ball, 0), (JointKind::Slider, 0), (JointKind::Cylindrical, 1)] {
+        for mass in [0.02, 1.0, 50.0] {
+            let slides = matches!(kind, JointKind::Slider | JointKind::Cylindrical);
+            let mut model = bar(mass);
+            // the one turns about Y, the other slides along Z
+            let z = if slides { Vec3::Z } else { Vec3::Y };
+            model.joints =
+                vec![Joint { kind, a: Marker::ground(Vec3::ZERO, z, Vec3::X), b: Marker::new(Some(0), Vec3::new(-100.0, 0.0, 0.0), z, Vec3::X) }];
+            let most = 2.0 * mass * G * if slides { 1.0 } else { 100.0 };
+            let mut live = ok(Live::new(&model, STEP));
+            ok(live.hold(Coord::new(0, dof), most, 0.2));
+            if kind == JointKind::Cylindrical {
+                ok(live.hold(Coord::new(0, 0), most * 100.0, 0.2));
+            }
+            let run = |live: &mut Live, seconds: f64, pull: f64| {
+                let mut z = Vec::new();
+                for _ in 0..(seconds / STEP) as usize {
+                    let force = [[0.0, 0.0, -pull, 0.0, 0.0, 0.0], [0.0; 6]];
+                    ok(live.step(&[Give { bodies: [Some(0), None], force, stiff: [[[[0.0; 6]; 6]; 2]; 2] }]));
+                    z.push(at(live, 0).z);
+                }
+                z
+            };
+            let end = |z: &[f64]| z.last().copied().unwrap_or(f64::NAN);
+            let stands = end(&run(&mut live, 2.0, 0.0));
+            let nearly = end(&run(&mut live, 1.0, 0.9 * mass * G));
+            let down = end(&run(&mut live, 0.3, 2.0 * mass * G));
+            let back = run(&mut live, 3.0, 0.0);
+            let past = back.iter().fold(f64::MIN, |a, z| a.max(*z));
+            println!("{kind:?} {mass} kg: stands {stands:.5}, nearly {nearly:.5}, pulled {down:.2}, back {:.5}, past {past:.5} mm", end(&back));
+            assert!(stands.abs() < 0.01 && nearly.abs() < 0.01 && down < -3.0 && end(&back).abs() < 0.01 && past < 0.01);
+        }
+    }
+}
+
+/// A ball joint holds however it is turned, and goes the short way to where it is told to hold.
+#[test]
+fn a_ball_joint_goes_to_where_it_is_told_to_hold() {
+    let mut model = bar(0.5);
+    model.joints = vec![Joint {
+        kind: JointKind::Ball,
+        a: Marker::ground(Vec3::ZERO, Vec3::Z, Vec3::X),
+        b: Marker::new(Some(0), Vec3::new(-100.0, 0.0, 0.0), Vec3::Z, Vec3::X),
+    }];
+    let mut live = ok(Live::new(&model, STEP));
+    let k = ok(live.hold(Coord::new(0, 0), 2.0 * 0.5 * G * 100.0, 0.1));
+    for to in [[0.3, -0.8, 0.5], [1.5, 1.0, -1.0], [0.0, 0.0, 3.0]] {
+        live.hold_to(k, &to);
+        (0..2880).for_each(|_| ok(live.step(&[])));
+        let now = live.values().concat();
+        println!("told {to:?}, at {now:?}");
+        assert!(now.iter().zip(&to).all(|(a, b)| (a - b).abs() < 1e-3));
+    }
+}
+
+/// Every hinge of a closed loop holds, one more than it takes: they share the weight and nothing moves; and a
+/// stop that is in the way of what holds wins.
+#[test]
+fn a_closed_loop_with_every_joint_held_stands_still() {
+    let level = |a: Vec3, b: Vec3, turn: f64| {
+        let length = a.dist(b);
+        let (mass, i) = (0.002 * length, 0.002 * length * length * length / 12.0);
+        let mut body = Body::at_rest(mass, Vec3::new(i * 0.01, i, i), (a + b) * 0.5);
+        body.orientation = Quat::from_axis_angle(Vec3::Y, turn);
+        body
+    };
+    let p = [Vec3::ZERO, Vec3::new(0.0, 0.0, 80.0), Vec3::new(100.0, 0.0, 80.0), Vec3::new(100.0, 0.0, 0.0)];
+    let bodies = vec![level(p[0], p[1], -TAU / 4.0), level(p[1], p[2], 0.0), level(p[3], p[2], -TAU / 4.0)];
+    let on = |body: usize, w: Vec3| {
+        let b = &bodies[body];
+        let back = b.orientation.to_mat3().transpose();
+        Marker::new(Some(body), b.local_point(w), back.mul_vec(Vec3::Y), back.mul_vec(Vec3::X))
+    };
+    let hinge = |a: Marker, b: Marker| Joint { kind: JointKind::Revolute, a, b };
+    let joints = vec![
+        hinge(Marker::ground(p[0], Vec3::Y, Vec3::X), on(0, p[0])),
+        hinge(on(0, p[1]), on(1, p[1])),
+        hinge(on(1, p[2]), on(2, p[2])),
+        hinge(Marker::ground(p[3], Vec3::Y, Vec3::X), on(2, p[3])),
+    ];
+    let gravity = Vec3::new(G, 0.0, -G);
+    let mut model = Model { bodies: bodies.clone(), joints, gravity, ..Model::default() };
+    let weight = model.bodies.iter().map(|b| b.mass).sum::<f64>() * G;
+    let run = |model: &Model, to: f64| {
+        let mut live = ok(Live::new(model, STEP));
+        for joint in 0..4 {
+            ok(live.hold(Coord::new(joint, 0), weight * 100.0, 0.1));
+        }
+        live.hold_to(0, &[to]);
+        live.hold_to(3, &[to]);
+        live.hold_to(1, &[-to]);
+        live.hold_to(2, &[-to]);
+        (0..2880).for_each(|_| ok(live.step(&[])));
+        (live.values().concat(), live.speeds().iter().map(|v| v.0.len()).fold(0.0, f64::max))
+    };
+    let (stands, speed) = run(&model, 0.0);
+    println!("{stands:?}, {speed:.1e} mm/s");
+    assert!(stands.iter().all(|v| v.abs() < 1e-4) && speed < 1e-4);
+    model.stops.push(Stop { at: Coord::new(0, 0), lower: -0.1, upper: 0.2 });
+    let (stopped, speed) = run(&model, 0.5);
+    println!("{stopped:?}, {speed:.1e} mm/s");
+    assert!((stopped[0] - 0.2).abs() < 1e-5 && speed < 1e-4);
+}

@@ -29,6 +29,7 @@
 mod endstop;
 mod floor;
 mod integrate;
+mod limits;
 mod linalg;
 pub mod loads;
 pub mod math;
