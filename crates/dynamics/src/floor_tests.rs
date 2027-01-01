@@ -1,6 +1,7 @@
 //! The floor against paper: what lands on it, stands and slides, and a mechanism that stands on
 //! it by its held joints.
 
+use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 use cad_geom::det::DetMath;
@@ -275,4 +276,135 @@ fn pressed_down_with_bent_knees_it_gets_up_again() {
         assert!(bends.chunks(3).all(|leg| leg[2] > 0.4 * leg[1]) && tilts < 30.0, "{bends:?}");
         assert!(left < 0.1 && jumps < 1.0 && off < 1.0, "{left} {jumps} {off}");
     }
+}
+
+/// A body on two legs that fold as a bird's do: the lower joint of each turns back as far as the knee turns forward,
+/// so that the foot and the body stay level while the body goes down, and forward by more. Its heels reach 20 mm back
+/// from the ankle, and its toes 60 mm forward. With the points that may touch the floor.
+fn folding() -> (Model, BTreeMap<usize, Vec<Vec3>>) {
+    let mut model = Model { gravity: slope(0.0), ..Model::default() };
+    model.bodies.push(block(0.4, [80.0, 60.0, 30.0], Vec3::new(0.0, 0.0, 265.0)));
+    let mut points = BTreeMap::from([(0, eight(80.0, 60.0, 30.0))]);
+    for y in [-30.0, 30.0] {
+        let ends = [(0.0, 250.0), (30.0, 190.0), (-30.0, 90.0), (-20.0, 10.0)].map(|(x, z)| Vec3::new(x, y, z));
+        let middle = |k: usize| (ends[k] + ends[k + 1]) * 0.5;
+        let parts = [
+            block(0.08, [12.0, 12.0, 60.0], middle(0)),
+            block(0.03, [10.0, 10.0, 110.0], middle(1)),
+            block(0.02, [10.0, 10.0, 80.0], middle(2)),
+            block(0.02, [80.0, 30.0, 10.0], Vec3::new(0.0, y, 5.0)),
+        ];
+        let (mut above, first) = (0, model.joints.len());
+        for (part, at) in parts.into_iter().zip(ends) {
+            let i = model.bodies.len();
+            let on = |model: &Model, b: usize| Marker::new(Some(b), at - model.bodies[b].position, Vec3::Y, Vec3::X);
+            model.bodies.push(part);
+            model.joints.push(Joint { kind: JointKind::Revolute, a: on(&model, above), b: on(&model, i) });
+            above = i;
+        }
+        points.insert(above, eight(80.0, 30.0, 10.0));
+        model.links.push(Link { driver: Coord::new(first + 1, 0), follower: Coord::new(first + 2, 0), ratio: -1.0, offset: None });
+    }
+    (model, points)
+}
+
+/// What the floor pushes a foot's joint with is its weight on the heels and on the toes, as on paper, whichever side
+/// of the joint the foot is on; no other joint turns a foot, and in the air there is none.
+#[test]
+fn a_foot_is_pushed_by_the_weight_on_its_edges() {
+    let (mut model, points) = folding();
+    let ankle = Coord::new(3, 0);
+    let foot = |model: &Model, at, height| model.foot(at, &points, height).map(|m| m.concat());
+    let all: f64 = model.bodies.iter().map(|b| b.mass).sum();
+    // the toes go down as its value grows, and are pushed back
+    let paper = [60.0, 20.0].map(|reach| (all * reach + 0.02 * 60.0f64.det_hypot(10.0)) * G);
+    let near = |found: Option<Vec<f64>>, paper: [f64; 2]| {
+        assert!(
+            found.as_ref().is_some_and(|f| f.len() == 2 && f.iter().zip(paper).all(|(f, p)| (f - p).abs() < 1e-6 * p)),
+            "{found:?} for {paper:?}"
+        );
+    };
+    near(foot(&model, ankle, 0.0), paper);
+    assert_eq!(foot(&model, ankle, -5.0), None, "in the air");
+    for other in [0, 1] {
+        assert_eq!(foot(&model, Coord::new(other, 0), 0.0), None, "joint {other}");
+    }
+    let j = model.joints[3];
+    model.joints[3] = Joint { a: j.b, b: j.a, ..j };
+    near(foot(&model, ankle, 0.0), [paper[1], paper[0]]);
+}
+
+/// On legs that fold: pressed straight down by a hand that lets go it stands again. Were its ankles held harder than
+/// the floor can push its heels, it would rock back on them, and fall over its toes when it is let go.
+#[test]
+fn pressed_down_on_folding_legs_it_stands_again() {
+    for down in [20.0, 40.0, 60.0] {
+        let (model, points) = folding();
+        let mut live = ok(Live::new(&model, STEP));
+        let most = live.weight().1 * 280.0;
+        for joint in [0, 1, 3, 4, 5, 7] {
+            let k = ok(live.hold(Coord::new(joint, 0), most, 0.07, 0.2));
+            if let Some(less) = model.foot(Coord::new(joint, 0), &points, 0.0) {
+                live.hold_less(k, &less);
+            }
+        }
+        let mut floor = Floor::new(&live, 0.0, 0.7, points.into_iter().collect());
+        (0..960).for_each(|_| go(&mut live, &mut floor, None));
+        let stood = at(&live, 0);
+        let tilt = |live: &Live| live.poses().first().map_or(f64::NAN, |p| p.1.rotation_vector().len().to_degrees());
+        let still = (stood - Vec3::new(0.0, 0.0, 265.0)).len();
+        assert!(still < 0.01 && tilt(&live) < 0.01, "what holds does not sag: {still} mm, {} degrees", tilt(&live));
+        let mut tilts = 0.0f64;
+        for k in 0..1440 {
+            let to = stood + Vec3::new(0.0, 0.0, -down) * (k as f64 / 480.0).min(1.0);
+            let f = live.guess().first().map_or(Vec3::ZERO, |p| to - p.0) * 1e6;
+            let mut hand = Give { bodies: [Some(0), None], force: [[f.x, f.y, f.z, 0.0, 0.0, 0.0], [0.0; 6]], stiff: [[[[0.0; 6]; 6]; 2]; 2] };
+            (0..3).for_each(|i| hand.stiff[0][0][i][i] = 1e6);
+            go(&mut live, &mut floor, Some(hand));
+            tilts = tilts.max(tilt(&live));
+        }
+        (0..4800).for_each(|_| go(&mut live, &mut floor, None));
+        let (off, left) = ((at(&live, 0) - stood).len(), tilt(&live));
+        println!("on folding legs pressed {down} mm: tilts {tilts:.1} degrees; then {left:.2} degrees, {off:.2} mm off");
+        assert!(left < 0.1 && off < 1.0, "{left} {off}");
+    }
+}
+
+/// Chains of so many bars out from the ground, side by side, their joints held but not hard enough, the last one's
+/// turn stopped.
+fn hung(chains: &[usize]) -> Live {
+    let mut model = Model { gravity: slope(0.0), ..Model::default() };
+    let mut ends = Vec::new();
+    for (c, bars) in chains.iter().enumerate() {
+        for k in 0..*bars {
+            let (i, y) = (model.bodies.len(), 100.0 * c as f64);
+            model.bodies.push(block(0.1, [50.0, 10.0, 10.0], Vec3::new(50.0 * k as f64 + 25.0, y, 0.0)));
+            let on = |b: usize, x: f64| Marker::new(Some(b), Vec3::X * x, Vec3::Y, Vec3::X);
+            let a = if k == 0 { Marker::ground(Vec3::Y * y, Vec3::Y, Vec3::X) } else { on(i - 1, 25.0) };
+            model.joints.push(Joint { kind: JointKind::Revolute, a, b: on(i, -25.0) });
+        }
+        ends.push(model.joints.len() - 1);
+    }
+    model.stops.extend(ends.into_iter().map(|j| Stop { at: Coord::new(j, 0), lower: -0.1, upper: 0.1 }));
+    let mut live = ok(Live::new(&model, STEP));
+    for joint in 0..model.joints.len() {
+        ok(live.hold(Coord::new(joint, 0), 0.1 * G * 20.0, 0.07, 0.2));
+    }
+    live
+}
+
+/// What is not joined does not feel the others: each chain goes as it does on its own, wherever it comes among them.
+#[test]
+fn what_is_not_joined_goes_its_own_way() {
+    let chains = [3, 1, 4, 2, 3];
+    let run = |chains: &[usize]| {
+        let mut live = hung(chains);
+        (0..960).for_each(|_| ok(live.step(&[])));
+        live.values().concat()
+    };
+    let alone: Vec<f64> = chains.iter().flat_map(|c| run(&[*c])).collect();
+    let together = run(&chains);
+    let apart = together.iter().zip(&alone).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    println!("{} joints, {:.3?}: {apart:.1e} rad apart at most", alone.len(), alone);
+    assert!(together.len() == alone.len() && apart < 1e-7, "{together:?} for {alone:?}");
 }

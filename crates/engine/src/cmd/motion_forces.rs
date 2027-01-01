@@ -244,9 +244,10 @@ impl Session {
         let wrong = |e: solidcraft_dynamics::DynamicsError| bad(CMD, e.to_string());
         let mut live = Live::new(&model, step).map_err(wrong)?;
         let first = live.values();
-        let held = if hold { held(&map, &model, &mut live, size).map_err(wrong)? } else { Vec::new() };
-        let touch = touch.into_iter().map(|(body, points)| (body, solidcraft_dynamics::corners(&points))).collect();
-        let floor = floor.then(|| Floor::new(&live, low.min(0.0), FRICTION, touch));
+        touch.values_mut().for_each(|points| *points = solidcraft_dynamics::corners(points));
+        let under = floor.then(|| low.min(0.0));
+        let held = if hold { held(&map, &model, &mut live, size, under.map(|height| (&touch, height))).map_err(wrong)? } else { Vec::new() };
+        let floor = under.map(|height| Floor::new(&live, height, FRICTION, touch.into_iter().collect()));
         let body = |id: u64| map.group_of.get(&id).and_then(|g| map.bodies.get(g)).map(|p| p.index);
         let placed = doc.occurrences.iter().map(|o| (o.id, (body(o.id), o.parent, joints::occurrence_world(&doc, o.id)))).collect();
         Ok(Mechanism { first, live, floor, held, map, places: Arc::new(Places { start, placed }) })
@@ -254,8 +255,15 @@ impl Session {
 }
 
 /// Every joint value that nothing else sets or drives holds from now on, against the whole weight over `size` (mm), the
-/// longest way across what moves.
-fn held(map: &Mapping, model: &Model, live: &mut Live, size: f64) -> solidcraft_dynamics::Result<Vec<Held>> {
+/// longest way across what moves. What turns a foot of it holds no harder than the floor can push that foot: `on` is each
+/// body's points that can touch it, and how high it is.
+fn held(
+    map: &Mapping,
+    model: &Model,
+    live: &mut Live,
+    size: f64,
+    on: Option<(&BTreeMap<usize, Vec<Vec3>>, f64)>,
+) -> solidcraft_dynamics::Result<Vec<Held>> {
     let driven: Vec<Coord> = model
         .forces
         .iter()
@@ -269,7 +277,11 @@ fn held(map: &Mapping, model: &Model, live: &mut Live, size: f64) -> solidcraft_
         for value in (0..each).filter(|v| !driven.contains(&Coord::new(joint, *v))) {
             let Some(rest) = At::of(*kind, value, values) else { continue };
             let (most, bends) = if matches!(rest, At::Slid(_)) { (weight, 0.1 * BENDS * size) } else { (weight * size, BENDS) };
-            let hold = live.hold(Coord::new(joint, value), most, bends, EASES)?;
+            let at = Coord::new(joint, value);
+            let hold = live.hold(at, most, bends, EASES)?;
+            if let Some(less) = on.and_then(|(points, height)| model.foot(at, points, height)) {
+                live.hold_less(hold, &less);
+            }
             out.push(Held { joint, value, hold, rest, goal: rest });
         }
     }
