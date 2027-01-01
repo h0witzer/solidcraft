@@ -128,7 +128,7 @@ fn walker() -> (Live, Floor) {
     }
     let mut live = ok(Live::new(&model, STEP));
     for joint in 0..model.joints.len() {
-        ok(live.hold(Coord::new(joint, 0), 0.68 * G * 230.0, 0.2));
+        ok(live.hold(Coord::new(joint, 0), 0.68 * G * 230.0, 0.07, 0.2));
     }
     let floor = Floor::new(&live, 0.0, 0.7, parts);
     (live, floor)
@@ -233,4 +233,46 @@ fn a_standing_body_yanked_about_comes_to_rest() {
         ends.push((fast, apart, low, last));
     }
     assert!(ends.iter().all(|(fast, apart, low, last)| *fast < 20_000.0 && *apart < 0.05 && *low > -25.0 && *last < 0.01), "{ends:?}");
+}
+
+/// With bent knees too: no joint takes the whole bend, and let go the body comes up level again.
+#[test]
+fn pressed_down_with_bent_knees_it_gets_up_again() {
+    for down in [20.0, 40.0, 60.0] {
+        let (mut live, mut floor) = walker();
+        let bent = TAU / 12.0;
+        for k in 0..2880 {
+            let now = bent * (k as f64 / 960.0).min(1.0);
+            for leg in 0..2 {
+                [-now, 2.0 * now, -now].iter().enumerate().for_each(|(j, v)| live.hold_to(3 * leg + j, &[*v]));
+            }
+            go(&mut live, &mut floor, None);
+        }
+        let stood = at(&live, 0);
+        let degrees = |live: &Live| live.values().concat().iter().map(|v| v.to_degrees()).collect::<Vec<f64>>();
+        let first = degrees(&live);
+        let (mut tilts, mut jumps) = (0.0f64, 0.0f64);
+        let tilt = |live: &Live| live.poses().first().map_or(f64::NAN, |p| p.1.rotation_vector().len().to_degrees());
+        for k in 0..1440 {
+            let to = stood + Vec3::new(0.0, 0.0, -down) * (k as f64 / 480.0).min(1.0);
+            let f = live.guess().first().map_or(Vec3::ZERO, |p| to - p.0) * 1e6;
+            let mut hand = Give { bodies: [Some(0), None], force: [[f.x, f.y, f.z, 0.0, 0.0, 0.0], [0.0; 6]], stiff: [[[[0.0; 6]; 6]; 2]; 2] };
+            (0..3).for_each(|i| hand.stiff[0][0][i][i] = 1e6);
+            go(&mut live, &mut floor, Some(hand));
+            tilts = tilts.max(tilt(&live));
+        }
+        let pressed = degrees(&live);
+        for _ in 0..3840 {
+            go(&mut live, &mut floor, None);
+            jumps = jumps.max(floor.clear(&live.poses()));
+        }
+        let bends: Vec<f64> = pressed.iter().zip(&first).map(|(a, b)| (a - b).abs()).collect();
+        let (off, left) = ((at(&live, 0) - stood).len(), tilt(&live));
+        println!(
+            "bent and pressed {down} mm: tilts {tilts:.1} degrees, joints {bends:.0?}; then {left:.2} degrees, jumps {jumps:.2} mm, {off:.2} mm off"
+        );
+        // hip, knee and foot: the body is free to tip about the first
+        assert!(bends.chunks(3).all(|leg| leg[2] > 0.4 * leg[1]) && tilts < 30.0, "{bends:?}");
+        assert!(left < 0.1 && jumps < 1.0 && off < 1.0, "{left} {jumps} {off}");
+    }
 }

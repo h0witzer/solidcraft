@@ -38,9 +38,6 @@ const EASES: f64 = 0.1;
 /// four feet then share a weight in only one way. Much more, and it would ring.
 const GIVES: f64 = 1e-5;
 pub(crate) const SINKS: f64 = 1e-4;
-/// Going this fast (rad/s, and a hundred times that in mm/s) a joint that holds pulls back by as much again as it
-/// holds against: pulled slowly it gives way all the same, but what is yanked does not flail.
-const FLAILS: f64 = 5.0;
 /// The same for what has none of its own, as a share of how far the push moves it.
 const LEAST: f64 = 1e-9;
 /// A corner this much deeper in the floor than those that hold its body up is held up too (mm): of a round
@@ -71,8 +68,12 @@ struct Before {
 /// A joint that holds.
 struct Hold {
     on: Held,
-    /// The most it holds against (mN·mm, or mN where it slides).
+    /// Where it was held in the last step.
+    was: Held,
+    /// What it holds against without giving way (mN·mm, or mN where it slides).
     most: f64,
+    /// Pushed this far aside (rad, or mm) it pushes back by as much again.
+    bends: f64,
     /// Pushed aside it comes back a third of the way in this many seconds.
     eases: f64,
 }
@@ -204,23 +205,14 @@ impl Live {
         let mass = self.system.bodies.iter().map(|b| b.mass).sum::<f64>();
         (mass, mass * self.system.gravity.len())
     }
-    /// It goes on from its speed alone, as after a knock: what is about to hold a body does so all at once.
-    pub fn knock(&mut self) -> Result<()> {
-        self.before = None;
-        self.aim()
-    }
-    /// Joint spring `k` of the model, in its order, is at rest at `value` from now on.
-    pub fn rest(&mut self, k: usize, value: f64) {
-        if let Some(s) = self.system.springs.get_mut(k) {
-            s.3 = value;
-        }
-    }
 
-    /// From now on joint value `at` holds where it is, against as much as `most` (mN·mm, or mN where it slides);
-    /// pushed further aside it gives way, and comes back a third of the way in `eases` seconds. A ball joint holds
-    /// about all three axes, whichever value is said. Returns its place among the holds, for [`Live::hold_to`].
-    pub fn hold(&mut self, at: Coord, most: f64, eases: f64) -> Result<usize> {
-        if !(most > 0.0 && most.is_finite() && eases >= 0.0 && eases.is_finite()) {
+    /// From now on joint value `at` holds where it is, against as much as `most` (mN·mm, or mN where it slides).
+    /// What pushes harder moves it, and has as much again to push against for every `bends` (rad, or mm) it is
+    /// aside: of several joints in a row all bend, not the weakest alone. Let go, it comes back a third of the way in
+    /// `eases` seconds. A ball joint holds about all three axes, whichever value is said. Returns its place among the
+    /// holds, for [`Live::hold_to`].
+    pub fn hold(&mut self, at: Coord, most: f64, bends: f64, eases: f64) -> Result<usize> {
+        if ![most, bends, eases].iter().all(|v| *v > 0.0 && v.is_finite()) {
             return Err(DynamicsError::InvalidModel("a joint holds against something, and comes back in some time".into()));
         }
         let wrong = || DynamicsError::InvalidModel(format!("joint {} has no value {} to hold", at.joint, at.dof));
@@ -248,13 +240,14 @@ impl Live {
             };
             Held::Value(i, self.value(i))
         };
-        self.holds.push(Hold { on, most, eases });
+        self.holds.push(Hold { on, was: on, most, bends, eases });
         let k = self.holds.len() - 1;
         let axes = if matches!(on, Held::Ball(..)) { 3 } else { 1 };
         self.pushes.extend((0..axes).map(|axis| (Which::Hold(k, axis), [0.0; 3])));
         Ok(k)
     }
-    /// Hold `k` holds at `to` from now on: its joint's value, or a ball joint's three.
+    /// Hold `k` holds at `to` from now on: its joint's value, or a ball joint's three. The joint goes there in one
+    /// step if it is strong enough; on a longer way it is to be told every step.
     pub fn hold_to(&mut self, k: usize, to: &[f64]) {
         match (self.holds.get_mut(k).map(|h| &mut h.on), to) {
             (Some(Held::Value(_, rest)), [to]) => *rest = *to,
@@ -394,20 +387,26 @@ impl Live {
         let own = s.springs.iter().map(|(i, k, c, rest)| {
             let mut r = s.coord_row(&kin, &self.guess, *i);
             r.phi -= rest;
-            (r, *k, *c)
+            (r, 0.0, *k, *c)
         });
+        // what holds is a spring too, and as slow as it comes back; where it is held may go along
         let held = self.holds.iter().flat_map(|h| {
-            let rows = match h.on {
-                Held::Value(i, _) => vec![s.coord_row(&kin, &self.guess, i)],
-                Held::Ball(joint, _) => (0..3).filter_map(|axis| s.ball_row(&kin, joint, axis, 0.0)).collect(),
-            };
-            let slow = h.most / if self.slides(h) { 100.0 * FLAILS } else { FLAILS };
-            rows.into_iter().map(move |r| (r, 0.0, slow))
+            let (phi, goes) = (self.aside(&kin, &self.guess, h.on), self.aside(&kin, &self.guess, h.was));
+            let rows = phi.into_iter().zip(goes).enumerate().filter_map(|(axis, (phi, was))| {
+                let row = match h.on {
+                    Held::Value(i, _) if axis == 0 => s.coord_row(&kin, &self.guess, i),
+                    Held::Value(..) => return None,
+                    Held::Ball(joint, _) => s.ball_row(&kin, joint, axis, 0.0)?,
+                };
+                Some((Row { phi, ..row }, (was - phi) / self.step))
+            });
+            let k = h.most / h.bends;
+            rows.map(move |(r, goes)| (r, goes, k, k * h.eases)).collect::<Vec<_>>()
         });
-        for (row, k, c) in own.chain(held) {
+        for (row, goes, k, c) in own.chain(held) {
             let rate: f64 = holds(&row).map(|(b, w)| self.on_course(b).map_or(0.0, |v| w.iter().zip(&v).map(|(w, v)| w * v).sum())).sum();
             for (a, w) in holds(&row) {
-                more(push.get_mut(a)?, &w, -k * row.phi - c * rate);
+                more(push.get_mut(a)?, &w, -k * row.phi - c * (rate - goes));
                 for (b, u) in holds(&row) {
                     blocks.push((a, b, w.map(|w| u.map(|u| w * u * (k + c * quick)))));
                 }
@@ -469,19 +468,29 @@ impl Live {
         Some(v)
     }
 
-    /// Where each hold has its joint at the end of the step: some of the way back from where it is now but
-    /// for how far it gives.
+    /// How far a joint is from where it is held: its value, or a ball joint's turn about each axis.
+    fn aside(&self, kin: &[Kin], y: &[f64], on: Held) -> [f64; 3] {
+        match on {
+            Held::Value(i, rest) => [self.system.coord_row(kin, y, i).phi - rest, 0.0, 0.0],
+            Held::Ball(joint, rest) => {
+                let off = self.system.ball(kin, joint).map_or(Vec3::ZERO, |q| q.compose(rest.conjugate()).rotation_vector());
+                [off.x, off.y, off.z]
+            }
+        }
+    }
+    /// Where each hold has its joint at the end of the step: where it is held then, and as far aside as it is now but
+    /// for some of the way back, and for how far it gives.
     fn aims(&self, now: &[Kin]) -> Vec<Held> {
         let aim = |(k, h): (usize, &Hold)| {
             let left = h.eases / (h.eases + self.step);
-            let gives = |axis: usize| self.pushed(Which::Hold(k, axis)) * self.gives(h) / h.most;
+            let mut aside = self.aside(now, &self.y, h.was);
+            for (axis, aside) in aside.iter_mut().enumerate() {
+                *aside = (*aside - self.pushed(Which::Hold(k, axis)) * self.gives(h) / h.most) * left;
+            }
+            let [x, y, z] = aside;
             match h.on {
-                Held::Value(i, rest) => Held::Value(i, rest + (self.value(i) - gives(0) - rest) * left),
-                Held::Ball(joint, rest) => {
-                    let off = self.system.ball(now, joint).map_or(Vec3::ZERO, |q| q.compose(rest.conjugate()).rotation_vector());
-                    let off = off - Vec3::new(gives(0), gives(1), gives(2));
-                    Held::Ball(joint, Quat::from_rotation_vector(off * left).compose(rest))
-                }
+                Held::Value(i, rest) => Held::Value(i, rest + x),
+                Held::Ball(joint, rest) => Held::Ball(joint, Quat::from_rotation_vector(Vec3::new(x, y, z)).compose(rest)),
             }
         };
         self.holds.iter().enumerate().map(aim).collect()
@@ -575,18 +584,13 @@ impl Live {
             Which::Hold(k, axis) => {
                 let hold = self.holds.get(k)?;
                 let most = hold.most;
-                let row = match *plan.aims.get(k)? {
-                    Held::Value(i, to) => {
-                        let mut r = s.coord_row(kin, y, i);
-                        r.phi -= to;
-                        r
-                    }
-                    Held::Ball(joint, to) => {
-                        let off = s.ball(kin, joint)?.compose(to.conjugate()).rotation_vector();
-                        s.ball_row(kin, joint, axis, *[off.x, off.y, off.z].get(axis)?)?
-                    }
+                let to = *plan.aims.get(k)?;
+                let row = match to {
+                    Held::Value(i, _) => s.coord_row(kin, y, i),
+                    Held::Ball(joint, _) => s.ball_row(kin, joint, axis, 0.0)?,
                 };
-                out.add(row, Limit::Between(-most, most), self.gives(hold) / most);
+                let phi = *self.aside(kin, y, to).get(axis)?;
+                out.add(Row { phi, ..row }, Limit::Between(-most, most), self.gives(hold) / most);
             }
             Which::Corner(b, c) => {
                 let floor = plan.floor?;
@@ -708,6 +712,7 @@ impl Live {
         self.y = y;
         self.time += self.step;
         self.pushes = pushes;
+        self.holds.iter_mut().for_each(|h| h.was = h.on);
         self.before = (!knocked && !self.knocked).then_some(Before { moved, speeds });
         self.knocked = knocked;
         self.aim()
