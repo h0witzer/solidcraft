@@ -40,6 +40,7 @@ use crate::model::{Coord, Force, JointKind, MAX_MAGNITUDE, MAX_PROJECTION_ITERAT
 use crate::{BodyState, DynamicsError, Energy, JointResult, Result};
 
 mod endstops;
+mod hung;
 mod live;
 
 pub(crate) use endstops::StopPush;
@@ -125,6 +126,7 @@ struct MarkerWorld {
 type Block = (usize, Vec3, Vec3);
 
 /// One constraint equation at a state: `Φ = 0`, `J u = rate_target`.
+#[derive(Clone)]
 pub(crate) struct Row {
     /// A's and B's parts (for a joint's own equations, its two sides).
     a: Option<Block>,
@@ -498,8 +500,9 @@ impl System {
 
     /// The constraint equations at time `t` but the stops': every joint's in joint order, then one
     /// per drive (`value − f(t) = 0`), then one per link (`follower − ratio·driver − offset = 0`).
-    fn lasting_rows(&self, kin: &[Kin], t: f64, y: &[f64]) -> Vec<Row> {
-        let mut rows = Vec::new();
+    /// `value` gives the rows of the joint values ([`System::coord_row`]).
+    fn lasting_rows(&self, kin: &[Kin], t: f64, value: impl Fn(usize) -> Row) -> Vec<Row> {
+        let mut rows = Vec::with_capacity(self.joint_row_count() + self.drives.len() + self.links.len());
         for j in &self.joints {
             let a = Self::marker_world(kin, &j.a);
             let b = Self::marker_world(kin, &j.b);
@@ -514,14 +517,14 @@ impl System {
                 Some((lo, _)) if f < lo => (lo, 0.0, 0.0),
                 _ => (f, fd, fdd),
             };
-            let mut r = self.coord_row(kin, y, *i);
+            let mut r = value(*i);
             r.phi -= f;
             r.jdot_u -= fdd;
             r.rate_target = fd;
             rows.push(r);
         }
         for l in &self.links {
-            let (f, d) = (self.coord_row(kin, y, l.follower), self.coord_row(kin, y, l.driver));
+            let (f, d) = (value(l.follower), value(l.driver));
             // A stop wins: while the link would drag its follower past a stop, the link gives
             // way, and it takes hold again when it would not.
             if let Some((lo, hi)) = self.stop_of(l.follower) {
@@ -547,7 +550,7 @@ impl System {
 
     /// The constraint equations at time `t`: [`System::lasting_rows`], then the stops'.
     fn rows(&self, kin: &[Kin], t: f64, y: &[f64]) -> Vec<Row> {
-        let mut rows = self.lasting_rows(kin, t, y);
+        let mut rows = self.lasting_rows(kin, t, |i| self.coord_row(kin, y, i));
         // A stop holds its value at the limit it went beyond, outside the band its flag and its
         // one-sided velocity row match within.
         for &(i, lo, hi) in &self.stops {
