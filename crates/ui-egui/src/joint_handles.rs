@@ -20,6 +20,7 @@ use crate::{
     ui_kit::{Container, Surface},
     viewport::Proj,
 };
+use solidcraft_engine::moved_between as moves;
 use solidcraft_theme::Tokens;
 
 #[derive(Clone, Debug)]
@@ -95,11 +96,6 @@ pub(crate) fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelStat
         Frames::Shown(sh) => Some((&sh.design, &sh.world, &sh.pending)),
         Frames::Applied { .. } => None,
     }
-}
-
-fn moves(design: &Document, pose: &Document) -> BTreeMap<u64, Mat> {
-    let mine: BTreeMap<u64, &Mat> = design.occurrences.iter().map(|o| (o.id, &o.transform)).collect();
-    pose.occurrences.iter().filter(|o| mine.get(&o.id).is_some_and(|m| **m != o.transform)).map(|o| (o.id, o.transform)).collect()
 }
 
 pub(crate) fn selected_occurrence(app: &SolveApp) -> Option<u64> {
@@ -195,8 +191,9 @@ pub(crate) fn begin(app: &mut SolveApp, occurrence: u64) -> bool {
 impl Mode {
     /// Update the joint axes and anchor for the selected placement.
     fn refresh(&mut self, app: &SolveApp) {
-        self.axes = joints::motion_axes(&app.session.doc, &app.session.model.state(), self.occurrence, &self.path);
-        let anchor = apply_point(&placed_world(&app.session.doc, self.occurrence, &self.path), self.local_anchor);
+        let shown = posed(app);
+        self.axes = joints::motion_axes(shown, &app.session.model.state(), self.occurrence, &self.path);
+        let anchor = apply_point(&placed_world(shown, self.occurrence, &self.path), self.local_anchor);
         // A planar ring stays on the moving frame; other rings retain the true hinge axis.
         // All rings keep the selected face's depth.
         for a in &mut self.axes {
@@ -205,8 +202,13 @@ impl Mode {
             }
             a.origin += a.axis * (anchor - a.origin).dot(a.axis);
         }
-        self.doc = app.session.doc.clone();
+        self.doc = shown.clone();
     }
+}
+
+/// The design, or where the last drag left its parts ([`solidcraft_engine::Session::keep_pose`]).
+fn posed(app: &SolveApp) -> &Arc<Document> {
+    app.session.kept_pose().unwrap_or(&app.session.doc)
 }
 
 /// A new selection or changed constraints must not leave handles for a stale part or pose.
@@ -237,7 +239,7 @@ pub(crate) fn sync(app: &mut SolveApp) {
         if !mode.path.is_empty() && picked_path(app, mode.occurrence) != mode.path {
             return;
         }
-        if !Arc::ptr_eq(&mode.doc, &app.session.doc) {
+        if !Arc::ptr_eq(&mode.doc, posed(app)) {
             mode.refresh(app);
         }
         if mode.axes.is_empty() {
@@ -352,8 +354,11 @@ pub(crate) fn visible(app: &SolveApp) -> bool {
         && app.tool.is_none()
         && app.session.active_sketch.is_none()
         && app.applying.is_none()
-        // Its axes stand where the design has the part, not where a release computing shows it.
+        // Its axes stand where the design has the part, not where a release computing, a drag of a
+        // design with soft parts or forces show it.
         && app.released.is_none()
+        && crate::joint_drag::began_on(app).is_none()
+        && app.session.forces.is_none()
         && !app.home.open
 }
 
@@ -390,7 +395,7 @@ pub(crate) fn cancel(app: &mut SolveApp) -> bool {
         app.session.drag_preview = None;
         app.viewport.joint_motions = None;
         match d.frames {
-            Frames::Shown(_) => {}
+            Frames::Shown(_) => app.session.show_kept_pose(),
             Frames::Applied { step, checkpoint, history } => {
                 let owns_step = step.is_some() && owns_applied_history(app, &step, history);
                 if let Some(checkpoint) = checkpoint {
@@ -556,22 +561,24 @@ fn polar(proj: &Proj, p: Pos2, a: &joints::MotionAxis) -> Option<(f64, f64)> {
 /// False when no drag starts.
 pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(axis) = hit(app, proj, p) else { return false };
-    let initial = joints::joint_values(&app.session.doc.active_assembly().assembly).get(&axis.joint).and_then(|q| q.get(axis.index)).copied();
+    let initial = joints::joint_values(&posed(app).active_assembly().assembly).get(&axis.joint).and_then(|q| q.get(axis.index)).copied();
     let Some(initial) = initial else { return false };
     let start = if axis.angular { polar(proj, p, &axis).map(|q| q.0) } else { along(proj, p, &axis) };
     let Some(start) = start else { return false };
+    let mut pose = app.session.doc.clone();
     let frames = if on_the_design(app, axis.planar_pivot.is_some()) {
         let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64());
         Frames::Applied { step: None, checkpoint, history: app.session.history_traversals() }
     } else {
         // As a joint drag's (`joint_drag::start`): over the design, not over a study's step.
-        app.session.end_play_preview();
+        let (world, from) = crate::joint_drag::starts_from(app);
+        pose = from;
         let s = &app.session;
         Frames::Shown(Box::new(Shown {
             design: s.doc.clone(),
-            world: crate::open_meshing::session_world(s),
+            world,
             pending: s.pending_moves.clone(),
-            pose: (*s.doc).clone(),
+            pose: (*pose).clone(),
             last_value: None,
             last_turn: None,
             carry: joints::FrameCarry::default(),
@@ -579,7 +586,7 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     };
     app.viewport.hover = None;
     let Some(mode) = app.viewport.joint_handles.as_mut() else { return false };
-    let world = placed_world(&app.session.doc, mode.occurrence, &mode.path);
+    let world = placed_world(&pose, mode.occurrence, &mode.path);
     let turn = axis.planar_pivot.and_then(|_| {
         let inverse = mat_inverse(&world)?;
         let (direction, _) = basis(axis.axis)?;
@@ -816,6 +823,9 @@ pub(crate) fn end_drag(app: &mut SolveApp) {
     if let Some(d) = mode.drag.take() {
         let shown_frame = app.session.drag_preview.take();
         match d.frames {
+            Frames::Shown(sh) if Arc::ptr_eq(&sh.design, &app.session.doc) && app.session.doc.any_soft() => {
+                crate::joint_drag::keep(app, sh.world, Arc::new(sh.pose));
+            }
             Frames::Shown(sh) => {
                 if Arc::ptr_eq(&sh.design, &app.session.doc)
                     && let Some(mut reach) = sh.last_turn
@@ -1747,6 +1757,41 @@ mod tests {
         assert!(h.app.session.drag_preview.is_none());
         assert!(!Arc::ptr_eq(&h.app.session.doc, &before_doc), "release applies the drive to the live document");
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the whole handle drag");
+    }
+
+    /// Beside a soft part a handle's drag is play as a part's is: the handles go along, and nothing is saved.
+    #[test]
+    fn a_handle_beside_a_soft_part_saves_nothing_and_goes_on_from_there() {
+        let (mut h, joint) = assembly("slider", Vec3::X, false);
+        for (id, p) in [
+            ("component.activate", json!({"component": "root"})),
+            ("component.create", json!({"name": "Strap"})),
+            ("solid.box", json!({"length": 40, "width": 5, "height": 2, "corner": [-60, -60, 0]})),
+            ("component.activate", json!({"component": "root"})),
+            ("soft.set", json!({"component": "Strap", "stiffness": 2})),
+        ] {
+            h.app.run(id, p).unwrap();
+        }
+        move_with_handles(&mut h);
+        h.frames(3);
+        let (doc, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let at_rest = joints::joint_values(&doc.assembly)[&joint][0];
+        for k in 1..=2 {
+            let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+            let proj = projection(&h);
+            let start = a.origin + a.axis * radius(&proj, &a).unwrap() * 0.7;
+            let (from, to) = (proj.to_screen(start).unwrap(), proj.to_screen(start + a.axis * 10.).unwrap());
+            pointer(&mut h, from, true);
+            move_to(&mut h, to);
+            pointer(&mut h, to, false);
+            h.frames(2);
+            assert!(Arc::ptr_eq(&doc, &h.app.session.doc) && h.app.session.undo.len() == undo && h.app.released.is_none(), "{k}: nothing is saved");
+            let posed = h.app.session.kept_pose().expect("the part stays where it was left");
+            let gone = joints::joint_values(&posed.assembly)[&joint][0] - at_rest;
+            assert!((gone - 10.0 * f64::from(k)).abs() < 1.0, "{k}: {gone} mm");
+            let now = &h.app.viewport.joint_handles.as_ref().unwrap().axes[0];
+            assert!(visible(&h.app) && (now.origin.dist(a.origin) - 10.0).abs() < 1.0, "{k}: the handles go along");
+        }
     }
 
     /// A handle's release that takes long to compute lands as a part drag's does

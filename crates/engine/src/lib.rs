@@ -45,6 +45,7 @@ pub mod fuzz;
 pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
+mod kept_pose;
 pub mod kernel_case;
 pub mod licences;
 mod mesh_lines;
@@ -146,6 +147,7 @@ pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
 pub use edit_start::SketchDomain;
 pub use edit_start::SketchFinishEvent;
+pub use kept_pose::moved_between;
 pub use solidcraft_doc as doc;
 pub use solidcraft_doc::Visibility;
 pub use solidcraft_dynamics as dynamics;
@@ -1349,6 +1351,9 @@ pub struct PlayPreview {
     /// The copy the last step shown left posed, for the next step to start from
     /// ([`cmd::motion_warm`]).
     pub warm: Option<WarmStart>,
+    /// What is shown is where a joint drag left the parts of a design with soft ones
+    /// ([`Session::keep_pose`]): the design with the joint values and placements it reached.
+    pub pose: Option<Arc<Document>>,
 }
 
 /// Where the open sketch was entered (`sketch.create`, `sketch.edit`): the design before it and
@@ -2207,6 +2212,8 @@ pub struct Session {
     pub play_preview: Option<PlayPreview>,
     /// Forces are on (`motion.forces`): where the running mechanism is now.
     pub forces: Option<cmd::motion_simulate::forces::Forces>,
+    /// What they run with, kept for the next time they are turned on. Never saved.
+    pub forces_with: cmd::motion_simulate::forces::With,
     /// Stops the work computing off the window thread for this design, shared with its copies.
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
@@ -3629,6 +3636,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             forces: None,
+            forces_with: Default::default(),
             world_cache: Default::default(),
             weld_beads: Default::default(),
             overhang_plate: Default::default(),
@@ -8486,6 +8494,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             forces: None,
+            forces_with: Default::default(),
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             weld_beads: self.weld_beads.clone(),
             overhang_plate: Default::default(),
@@ -8801,6 +8810,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             forces: None,
+            forces_with: Default::default(),
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,

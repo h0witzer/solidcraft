@@ -2022,7 +2022,7 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
         let world = s.world_state();
         s.drag_preview = shown;
         s.play_preview =
-            Some(crate::PlayPreview { design: s.doc.clone(), world: world?, pending: s.pending_moves.clone(), poses: false, warm: None });
+            Some(crate::PlayPreview { design: s.doc.clone(), world: world?, pending: s.pending_moves.clone(), poses: false, warm: None, pose: None });
     }
     // A copy solves from the design's own poses, or from the pose the last step left when that is
     // the same and nearer (`motion_warm`): a step after another follows the crank a few degrees,

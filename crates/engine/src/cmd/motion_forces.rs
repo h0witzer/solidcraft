@@ -2,6 +2,10 @@
 //! soft parts and its joints' dampers, until they are turned off. Nothing of that is saved: turned off,
 //! everything is where the design has it.
 //!
+//! What stands on something grounded, or has nothing grounded, runs over a level floor under everything
+//! shown ([`solidcraft_dynamics::Floor`]); what hangs has one when asked ([`With::floor`]). Its joints swing free, or each holds as a spring would that has the whole weight to carry
+//! ([`With::hold`]): a leg stands, and comes back when it is pulled aside.
+//!
 //! What ties soft parts to it is worked out in the window, where they are: a [`Mechanism`] is the
 //! stiff side, run one step at a time with what the soft ones do to it
 //! ([`solidcraft_dynamics::Give`]).
@@ -9,9 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use solidcraft_doc::IDENTITY;
-use solidcraft_dynamics::{Give, Live};
-use solidcraft_geom::Vec3Geom;
+use solidcraft_doc::{IDENTITY, ModelState, apply_point, apply_vector};
+use solidcraft_dynamics::{Floor, Force, Give, Live};
+use solidcraft_geom::{Aabb3, Vec3Geom};
 
 use super::*;
 use crate::schema::motion_simulate::{ForcesParams, ForcesResult, JointValues};
@@ -25,10 +29,38 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("motion.forces", "Force
     .contract(&CONTRACT)
     .output(output_schema_for::<ForcesResult>)
     .params(
-        "on?: bool (default: the other of what it is) → on, moving: how many rigid groups can move, joints: [{joint, values}] where they are now (degrees, mm), pace?: how fast it runs (1 is real time), warnings?. On, the assembly runs by itself in the \
-         window: weight, soft parts that push back on what holds them, the damping and position drives of joint.dynamics, saved limits as hard stops. What no joint or soft \
-         part ties to something grounded stays where it is. None of it is saved: off, everything is where the design has it",
+        "on?: bool (default: the other of what it is; true when another parameter is given), floor?: bool (the parts land, stand and slide on a level floor under all of them, or \
+         at the origin if they are higher; until set: there is one unless the lowest part hangs from something grounded), hold?: bool (false until set: every joint springs back to where it was when forces came on, strong enough to carry \
+         the assembly), loose?: bool (false until set: grounded parts are let go, and there is a floor for them) → on, floor, hold, loose, moving: how many rigid groups can move, \
+         joints: [{joint, values}] where they are now (degrees, mm), pace?: how fast it runs (1 is real time), warnings?. On, the assembly runs by itself in the \
+         window: weight, soft parts that push back on what holds them, the damping and position drives of joint.dynamics, saved limits as hard stops. Without a floor, what no \
+         joint or soft part ties to something grounded stays where it is. None of it is saved: off, everything is where the design has it",
     )];
+
+/// How far the joints that hold give where the whole weight pulls across the whole size (rad, and a tenth
+/// of that of the size where they slide); and how slowly they come back, let go: to a third of the way in this
+/// many seconds. What stands and was pressed down gets up by that; much sooner, it would jump.
+const GIVES: f64 = 0.07;
+const EASES: f64 = 0.2;
+/// The joints that hold go to where a motion study has them together, none faster than this (rad/s, and a hundred
+/// times that in mm/s), and this share of the way each second: the study's steps come in jumps when the computer
+/// is busy.
+const GLIDES: f64 = 3.0;
+const CATCHES_UP: f64 = 12.0;
+/// What one part rubs on the floor with: wood on wood, rubber more, steel less.
+const FRICTION: f64 = 0.7;
+
+/// What the mechanism runs with. The session's only, never saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct With {
+    /// A level floor under it, or none; unsaid, one unless its lowest part hangs from something grounded,
+    /// which could go no lower.
+    pub floor: Option<bool>,
+    /// Every joint springs back to where it was at the start.
+    pub hold: bool,
+    /// What is grounded is let go, to stand on the floor.
+    pub loose: bool,
+}
 
 /// Forces on: where the running mechanism has the joints.
 #[derive(Clone, Debug, Default)]
@@ -41,21 +73,44 @@ pub struct Forces {
 
 fn forces(s: &mut Session, p: &Value) -> Result<Value> {
     let params: ForcesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    let on = params.on.unwrap_or(s.forces.is_none());
+    let asked = [params.floor, params.hold, params.loose];
+    let on = params.on.unwrap_or(s.forces.is_none() || asked.iter().any(Option::is_some));
+    let had = s.forces_with;
+    // what is let go needs a floor, or it would fall for good
+    let loose = params.loose.unwrap_or(had.loose && params.floor != Some(false));
+    if loose && params.floor == Some(false) {
+        return Err(bad(CMD, "what is let go needs the floor: `loose` and no `floor` exclude each other"));
+    }
+    let with = With { floor: if loose { Some(true) } else { params.floor.or(had.floor) }, hold: params.hold.unwrap_or(had.hold), loose };
     let doc = s.doc.clone();
     let shown = |(id, q): &(u64, Vec<f64>)| {
         let kind = doc.assembly.joints.iter().find(|j| j.id == *id)?.kind;
         let values = q.iter().enumerate().map(|(i, v)| if kind.is_angle(i) { v.to_degrees() } else { *v }).collect();
         Some(JointValues { joint: *id, values, at_stop: None })
     };
-    let mut out = ForcesResult { on, moving: 0, joints: Vec::new(), pace: None, warnings: Vec::new(), param_warnings: Vec::new() };
+    let With { floor, hold, loose } = with;
+    let mut out = ForcesResult {
+        on,
+        floor: floor == Some(true),
+        hold,
+        loose,
+        moving: 0,
+        joints: Vec::new(),
+        pace: None,
+        warnings: Vec::new(),
+        param_warnings: Vec::new(),
+    };
+    s.forces_with = with;
     if on {
-        let mechanism = s.mechanism(1.0 / 960.0)?;
+        // one that cannot run leaves what runs as it is
+        let mechanism = s.mechanism(1.0 / 960.0).inspect_err(|_| s.forces_with = had)?;
+        out.floor = mechanism.floor().is_some();
         (out.moving, out.warnings) = (mechanism.places.start.len(), mechanism.map.warnings);
         let now = s.forces.get_or_insert_default();
         (out.joints, out.pace) = (now.values.iter().filter_map(shown).collect(), now.pace);
     } else if s.forces.take().is_some() {
-        s.end_play_preview();
+        // where a drag left the parts before, or the design has them
+        s.show_kept_pose();
     }
     serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -63,16 +118,30 @@ fn forces(s: &mut Session, p: &Value) -> Result<Value> {
 /// The stiff parts of the design shown, ready to run.
 pub struct Mechanism {
     live: Live,
+    floor: Option<Floor>,
+    held: Vec<Held>,
     map: Mapping,
     pub places: Arc<Places>,
     /// What the solver said of each joint at the start, to count its turns as the design does.
     first: Vec<Vec<f64>>,
 }
 
+/// A joint value that springs back: the joint's place among the mechanism's, which of its values, and the
+/// spring's place among the model's.
+struct Held {
+    joint: usize,
+    value: usize,
+    spring: usize,
+    turns: bool,
+    /// Where it springs back to, and where that is on its way to.
+    rest: f64,
+    goal: f64,
+}
+
 /// Where the placements are with the bodies anywhere. It stays the same while the mechanism runs, so each
 /// soft part has it on its own thread.
 pub struct Places {
-    /// Each body's centre of mass and axes where the design has it.
+    /// Each body's center of mass and axes where the design has it.
     start: Vec<(Vec3, Quat)>,
     /// Every placement's body, if it has one that moves, its parent and where the design has it in
     /// the world.
@@ -87,14 +156,25 @@ fn rigid(turn: &Mat3, at: Vec3) -> Mat {
 
 impl Session {
     /// The design as it is shown, as a mechanism that runs in steps of `step` seconds: its soft parts
-    /// left out, and with them their weight; what nothing ties to the ground stays.
+    /// left out, and with them their weight; without a floor, what nothing ties to the ground stays.
     pub fn mechanism(&self, step: f64) -> Result<Mechanism> {
+        let With { floor, hold, loose } = self.forces_with;
         let mut doc = placed_design(self);
         for o in &mut doc.occurrences {
             if let Some(at) = self.drag_moves().get(&o.id) {
                 o.transform = *at;
             }
+            o.grounded &= !loose;
         }
+        // from where a drag left them, the joints' limits are as far away as they are from there
+        if let Some(pose) = self.kept_pose() {
+            for j in &mut doc.assembly.joints {
+                if let Some(posed) = pose.assembly.joints.iter().find(|p| p.id == j.id) {
+                    j.values.clone_from(&posed.values);
+                }
+            }
+        }
+        let corners = if floor == Some(false) && !hold { Vec::new() } else { corners_of(&doc, &doc.placements(), &self.model.state()) };
         let soft = self.doc.soft_occurrences();
         let held_by = |joints: &Vec<u64>, soft: u64| {
             let on = self.doc.assembly.joints.iter().filter(|j| joints.contains(&j.id));
@@ -102,15 +182,96 @@ impl Session {
         };
         let ties: Vec<Vec<u64>> = soft.iter().map(|(id, joints)| held_by(joints, *id)).collect();
         doc.remove_occurrences(&soft.iter().map(|(id, _)| *id).collect());
-        let (mut model, mut map) = model_from(self, &doc, Vec3::new(0.0, 0.0, -STANDARD_GRAVITY), Some(&ties))?;
+        let found = |ties: Option<&[Vec<u64>]>| model_from(self, &doc, Vec3::new(0.0, 0.0, -STANDARD_GRAVITY), ties);
+        let low = lowest(&corners, |_| true);
+        let floor = match floor {
+            Some(said) => said,
+            None => {
+                let map = found(Some(&ties))?.1;
+                let hangs = |o: u64| map.group_of.get(&o).is_some_and(|g| map.bodies.contains_key(g)) || soft.iter().any(|(id, _)| *id == o);
+                // as low as what stands there, or nothing does
+                lowest(&corners, |o| !hangs(o)) < low + 0.1 || !corners.iter().any(|(o, _)| !hangs(*o))
+            }
+        };
+        let (mut model, mut map) = found(if floor { None } else { Some(&ties) })?;
         let left_out = inputs::dynamics(&map, &mut model);
         map.warnings.extend(left_out);
         let start = model.bodies.iter().map(|b| (b.position, b.orientation)).collect();
-        let live = Live::new(&model, step).map_err(|e| bad(CMD, e.to_string()))?;
+        // each body's own, in its axes from its center of mass, and the longest way across all of them
+        let (mut touch, mut moving) = (BTreeMap::<usize, Vec<Vec3>>::new(), Aabb3::EMPTY);
+        for (on, points) in &corners {
+            let Some(body) = map.group_of.get(on).and_then(|g| map.bodies.get(g)) else { continue };
+            let back = body.axes.transpose();
+            points.iter().for_each(|p| moving.add(*p));
+            touch.entry(body.index).or_default().extend(points.iter().map(|p| back.mul_vec(*p - body.center)));
+        }
+        let size = if moving.is_empty() { 1.0 } else { moving.diagonal().max(1.0) };
+        let mut held = if hold { held(&mut map, &mut model, size) } else { Vec::new() };
+        let wrong = |e: solidcraft_dynamics::DynamicsError| bad(CMD, e.to_string());
+        let mut live = Live::new(&model, step).map_err(wrong)?;
+        let first = live.values();
+        for h in &mut held {
+            h.rest = value(&first, h);
+            h.goal = h.rest;
+            live.rest(h.spring, h.rest);
+        }
+        let touch = touch.into_iter().map(|(body, points)| (body, solidcraft_dynamics::corners(&points))).collect();
+        let floor = floor.then(|| Floor::new(&live, low.min(0.0), FRICTION, touch));
+        live.knock().map_err(wrong)?;
         let body = |id: u64| map.group_of.get(&id).and_then(|g| map.bodies.get(g)).map(|p| p.index);
         let placed = doc.occurrences.iter().map(|o| (o.id, (body(o.id), o.parent, joints::occurrence_world(&doc, o.id)))).collect();
-        Ok(Mechanism { first: live.values(), live, map, places: Arc::new(Places { start, placed }) })
+        Ok(Mechanism { first, live, floor, held, map, places: Arc::new(Places { start, placed }) })
     }
+}
+
+fn value(of: &[Vec<f64>], h: &Held) -> f64 {
+    of.get(h.joint).and_then(|q| q.get(h.value)).copied().unwrap_or(0.0)
+}
+
+/// A spring and a damper on every joint value that nothing else sets or drives, for the whole weight
+/// over `size` (mm), the longest way across what moves. What cannot hold is said in `map`'s warnings.
+fn held(map: &mut Mapping, model: &mut Model, size: f64) -> Vec<Held> {
+    let springs = |model: &Model| model.forces.iter().filter(|f| matches!(f, Force::JointSpring { .. })).count();
+    let driven: Vec<Coord> = model
+        .forces
+        .iter()
+        .filter_map(|f| if let Force::JointSpring { at, stiffness, .. } = f { (*stiffness > 0.0).then_some(*at) } else { None })
+        .chain(model.links.iter().map(|l| l.follower))
+        .collect();
+    let weight = model.bodies.iter().map(|b| b.mass).sum::<f64>() * model.gravity.length();
+    let mut out = Vec::new();
+    for (joint, (id, kind)) in map.joints.iter().enumerate() {
+        if *kind == JointKind::Ball {
+            map.warnings.push(format!("ball joint `{}` swings free: it does not hold", map.names.get(id).map_or("", String::as_str)));
+            continue;
+        }
+        for value in (0..kind.dofs().len()).filter(|v| !driven.contains(&Coord::new(joint, *v))) {
+            let stiffness = if kind.is_angle(value) { weight * size / GIVES } else { weight / (0.1 * GIVES * size) };
+            out.push(Held { joint, value, spring: springs(model), turns: kind.is_angle(value), rest: 0.0, goal: 0.0 });
+            model.forces.push(Force::JointSpring { at: Coord::new(joint, value), stiffness, damping: stiffness * EASES, rest: 0.0 });
+        }
+    }
+    out
+}
+
+/// The points each part can touch the floor with first, in the world, by its placement: of what
+/// `placements` puts there, cables left out.
+fn corners_of(doc: &solidcraft_doc::Document, placements: &[(u64, Vec<u64>, Mat)], state: &ModelState) -> Vec<(u64, Vec<Vec3>)> {
+    let owners = doc.model_body_components(state);
+    let mut all: Vec<(u64, &Mat, &solidcraft_doc::ModelBody)> = Vec::new();
+    for (component, path, at) in placements {
+        let own = state.bodies.iter().zip(&owners).filter(|(b, of)| *of == component && doc.cable_of(b).is_none());
+        all.extend(own.map(|(b, _)| (path.last().copied().unwrap_or(0), at, b)));
+    }
+    // a part's corners are its mesh's furthest points, wherever it is
+    let found = solidcraft_kernel::map_on_threads(&all, 16, |(on, at, b)| {
+        (*on, solidcraft_dynamics::corners(&b.mesh().positions).iter().map(|p| apply_point(at, *p)).collect::<Vec<Vec3>>())
+    });
+    found.into_iter().flatten().collect()
+}
+
+fn lowest(of: &[(u64, Vec<Vec3>)], among: impl Fn(u64) -> bool) -> f64 {
+    of.iter().filter(|(on, _)| among(*on)).flat_map(|(_, points)| points).map(|p| p.z).fold(f64::INFINITY, f64::min)
 }
 
 impl Places {
@@ -135,9 +296,48 @@ impl Mechanism {
     pub fn poses(&self) -> Vec<(Vec3, Quat)> {
         self.live.poses()
     }
-    /// Runs one step with what the soft parts and the pointer do to the bodies.
+    /// Runs one step with what the soft parts and the pointer do to the bodies, and the floor.
     pub fn step(&mut self, gives: &[Give]) -> std::result::Result<(), String> {
-        self.live.step(gives).map_err(|e| e.to_string())
+        let wrong = |e: solidcraft_dynamics::DynamicsError| e.to_string();
+        let h = self.live.step_size();
+        let furthest = self.held.iter().map(|h| (h.goal - h.rest).abs() / if h.turns { 1.0 } else { 100.0 }).fold(0.0, f64::max);
+        for held in &mut self.held {
+            let goes = (held.goal - held.rest) * (CATCHES_UP * h).min(GLIDES * h / furthest.max(1e-9));
+            held.rest += goes;
+            // the damper is not to hold it back from that
+            self.live.rest(held.spring, held.rest + goes * EASES / h);
+        }
+        let Some(floor) = &mut self.floor else { return self.live.step(gives).map_err(wrong) };
+        let under = floor.gives(&self.live);
+        self.live.step(&[gives, &under].concat()).map_err(wrong)?;
+        // whoever asks where the bodies go next is told of the knock
+        if floor.lands(&self.live) { self.live.knock().map_err(wrong) } else { Ok(()) }
+    }
+    /// The joints that hold do so from now on as they are with the placements at `at` in the world: a step
+    /// of a motion study, which the parts then follow as well as they can, smoothly. An angle goes the short way.
+    pub fn hold_at(&mut self, at: &BTreeMap<u64, Mat>) {
+        let mut poses = self.places.start.clone();
+        for (id, to) in at {
+            let Some((Some(body), _, was)) = self.places.placed.get(id) else { continue };
+            let (Some(pose), Some(start), Some(back)) = (poses.get_mut(*body), self.places.start.get(*body), mat_inverse(was)) else { continue };
+            let gone = mat_mul(to, &back);
+            let col = |c: usize| apply_vector(&gone, [Vec3::X, Vec3::Y, Vec3::Z][c]);
+            let Some(turn) = Quat::from_mat3(&Mat3::from_cols(col(0), col(1), col(2))) else { continue };
+            *pose = (apply_point(&gone, start.0), turn.compose(start.1));
+        }
+        let values = self.live.values_at(&poses);
+        for h in &mut self.held {
+            let to = value(&values, h);
+            h.goal = to + if h.turns { TAU * ((h.rest - to) / TAU).round() } else { 0.0 };
+        }
+    }
+    /// Where the floor is (mm, world Z), if there is one.
+    pub fn floor(&self) -> Option<f64> {
+        self.floor.as_ref().map(Floor::height)
+    }
+    /// How far the lowest part is over the floor (mm); none without one.
+    pub fn over_floor(&self) -> Option<f64> {
+        self.floor.as_ref().map(|f| f.clear(&self.live.poses()))
     }
     /// How far the body that went furthest is from where it was in `poses`, a turn counted at 100 mm (mm).
     pub fn gone(&self, poses: &[(Vec3, Quat)]) -> f64 {

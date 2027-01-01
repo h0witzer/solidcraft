@@ -3,7 +3,8 @@
 //! first say what they will do to what holds them, their own weight and swing with it; the
 //! mechanism is solved with that as one; then they go where it went. The window shows the last
 //! step as it shows a study's preview, over the design, and saves none of it: forces off,
-//! everything is where the design has it. The pointer pulls a part as a stiff spring would.
+//! everything is where the design has it. The pointer pulls a part as a stiff spring would. A card in
+//! the corner says what it runs with ([`With`]): changed, it starts again from where it did.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use cad_values::Vec3;
 use serde_json::json;
 use softcore::part::{Lean, Place, STEP, Soft};
-use solidcraft_engine::cmd::motion_simulate::forces::{Forces, Mechanism, Places};
+use solidcraft_engine::cmd::motion_simulate::forces::{Forces, Mechanism, Places, With};
 use solidcraft_engine::doc::{Document, Mat, SoftHold, apply_point, mat_inverse, soft_places};
 use solidcraft_engine::dynamics::{Give, Quat};
 use solidcraft_engine::{DragPreview, PlayPreview};
@@ -30,7 +31,7 @@ const AHEAD: f64 = 30.0;
 /// Everything is at rest once nothing got further than this (mm) in this many pictures.
 const REST: (f64, u32) = (0.1, 180);
 
-/// Each body's centre of mass and axes.
+/// Each body's center of mass and axes.
 type Poses = Arc<Vec<(Vec3, Quat)>>;
 
 /// What a soft part's thread is told to do next.
@@ -78,6 +79,8 @@ type Pull = Option<(u64, Vec3, Vec3)>;
 #[derive(Default)]
 struct Told {
     pull: Pull,
+    /// Where a motion study's step has the parts, until the joints have been told.
+    step: Option<BTreeMap<u64, Mat>>,
     /// Something was done to it: at rest, it goes on.
     stirred: bool,
     ended: bool,
@@ -91,6 +94,9 @@ struct Told {
 /// A running mechanism. It ends with this.
 struct Running {
     design: Arc<Document>,
+    with: With,
+    /// Where the floor is that it runs over (mm, world Z), if there is one.
+    floor: Option<f64>,
     told: Arc<(Mutex<Told>, Condvar)>,
     shown: u64,
     /// The placements that can move.
@@ -136,8 +142,12 @@ pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context) {
     let mut m = std::mem::take(&mut app.viewport.mechanics);
     if !on {
         m = Mechanics::default();
-    } else if m.running.as_ref().is_none_or(|r| !Arc::ptr_eq(&r.design, &app.session.doc)) {
-        // turned on, or the design changed under it: from where the design has everything
+    } else if m.running.as_ref().is_none_or(|r| !Arc::ptr_eq(&r.design, &app.session.doc) || r.with != app.session.forces_with) {
+        // turned on, or what it runs with or the design changed: from where the last drag left
+        // everything, or the design has it
+        if m.running.is_some() {
+            app.session.show_kept_pose();
+        }
         m = Mechanics::default();
         if soft_parts::measured(app) {
             match start(app, ctx) {
@@ -176,7 +186,7 @@ fn show(app: &mut SolveApp, moves: BTreeMap<u64, Mat>, stand: Forces) {
         s.end_play_preview();
         s.drag_preview = None;
         let Ok(world) = s.world_state() else { return };
-        s.play_preview = Some(PlayPreview { design: s.doc.clone(), world, pending: s.pending_moves.clone(), poses: false, warm: None });
+        s.play_preview = Some(PlayPreview { design: s.doc.clone(), world, pending: s.pending_moves.clone(), poses: false, warm: None, pose: None });
     }
     s.drag_preview = Some(DragPreview { design: s.doc.clone(), moves });
     if s.forces.is_some() {
@@ -186,6 +196,7 @@ fn show(app: &mut SolveApp, moves: BTreeMap<u64, Mat>, stand: Forces) {
 
 fn start(app: &mut SolveApp, ctx: &egui::Context) -> Result<Running, String> {
     let mechanism = app.session.mechanism(STEP).map_err(|e| e.to_string())?;
+    let floor = mechanism.floor();
     let mut parts = Vec::new();
     soft_parts::led_by(app, |holds, others| {
         let ((orders, mine), (answers, said)) = (channel(), channel());
@@ -202,7 +213,7 @@ fn start(app: &mut SolveApp, ctx: &egui::Context) -> Result<Running, String> {
         }
     });
     thread.map_err(|e| e.to_string())?;
-    Ok(Running { design: app.session.doc.clone(), told, shown: 0, movable })
+    Ok(Running { design: app.session.doc.clone(), with: app.session.forces_with, floor, told, shown: 0, movable })
 }
 
 fn run(mut m: Mechanism, parts: &[Led], told: &(Mutex<Told>, Condvar), ctx: &egui::Context) -> Result<(), String> {
@@ -224,6 +235,9 @@ fn run(mut m: Mechanism, parts: &[Led], told: &(Mutex<Told>, Condvar), ctx: &egu
             }
             if t.ended {
                 return Ok(());
+            }
+            if let Some(at) = t.step.take() {
+                m.hold_at(&at);
             }
             t.pull
         };
@@ -376,6 +390,69 @@ pub(super) fn start_pull(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     true
 }
 
+/// A motion study's step while forces are on, `moves` being where it has the placements in their
+/// parents: the joints hold there, and the parts follow as weight and the floor let them. False with
+/// forces off: the step is shown as it is.
+pub(crate) fn lead(app: &mut SolveApp, moves: &BTreeMap<u64, Mat>) -> bool {
+    if app.session.forces.is_none() {
+        return false;
+    }
+    if !app.session.forces_with.hold {
+        let _ = app.run("motion.forces", json!({"on": true, "hold": true}));
+    }
+    let Some(r) = &app.viewport.mechanics.running else { return true };
+    let at = r.movable.iter().map(|o| (*o, soft_parts::placed_at(&app.session.doc, *o, |o| moves.get(&o)))).collect();
+    r.told(|t| (t.step, t.stirred) = (Some(at), true));
+    r.told.1.notify_all();
+    true
+}
+
+/// Where the floor is that the parts land on while forces are on (mm, world Z).
+pub(super) fn floor(app: &SolveApp) -> Option<f64> {
+    app.viewport.mechanics.running.as_ref()?.floor
+}
+
+/// What the mechanism runs with, in the corner of the view while forces are on, and a button to end it.
+pub(super) fn card(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect) {
+    let Some(running) = app.viewport.mechanics.running.as_ref().filter(|_| app.session.forces.is_some() && !app.home.open) else { return };
+    let (had, t) = ((running.floor.is_some(), running.with.hold, running.with.loose), super::Tokens::get());
+    let ((mut floor, mut hold, mut loose), mut off, mut again) = (had, false, false);
+    let host = crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Canvas);
+    // beside the browser and over the history, never on them
+    let free = crate::viewport_layout::free_rect(crate::shell::content_rect(app, view), &crate::shell::covered_rects(app));
+    let at = free.left_bottom() + egui::vec2(t.space_8, -t.space_8);
+    host.area(egui::Id::unique("forces_card")).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(at).show(ui.ctx(), |ui| {
+        let frame = host.frame(ui.ctx(), t.overlay, crate::frame::Side::Right).inner_margin(t.space_12);
+        crate::ui_kit::Container::show_backing(ui, frame, |ui| {
+            ui.label(egui::RichText::new(crate::tr!(app, "cmd.motion_forces")).strong());
+            crate::ui_kit::checkbox(ui, crate::tr!(app, "forces.floor"), &mut floor);
+            crate::ui_kit::checkbox(ui, crate::tr!(app, "forces.hold"), &mut hold);
+            crate::ui_kit::checkbox(ui, crate::tr!(app, "forces.loose"), &mut loose);
+            ui.label(egui::RichText::new(crate::tr!(app, "forces.hint")).weak());
+            ui.horizontal(|ui| {
+                again = crate::ui_kit::button(ui, crate::tr!(app, "ui.start_over"), crate::ui_kit::Button::Normal).clicked();
+                off = crate::ui_kit::button(ui, crate::tr!(app, "forces.stop"), crate::ui_kit::Button::Normal).clicked();
+            });
+        });
+    });
+    if off {
+        let _ = app.run("motion.forces", json!({"on": false}));
+    }
+    if again {
+        // from where it began, what fell over stands again
+        app.session.show_kept_pose();
+        app.viewport.mechanics = Mechanics::default();
+        ui.ctx().request_repaint();
+    }
+    // only what was clicked is said: what is let go brings its floor, and no floor lets nothing go
+    let said = [("floor", floor, had.0), ("hold", hold, had.1), ("loose", loose, had.2)].into_iter().find(|(_, now, was)| now != was);
+    if let Some((what, now, _)) = said
+        && let Err(why) = app.run("motion.forces", json!({"on": true, what: now}))
+    {
+        app.set_status(why, true);
+    }
+}
+
 /// The placement that puts body `name` in the world.
 fn placement_of(app: &SolveApp, name: &str) -> Option<u64> {
     let (doc, model) = (&app.session.doc, app.session.model.state());
@@ -422,7 +499,9 @@ pub(super) fn let_go(app: &mut SolveApp) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use cad_values::Vec3;
     use serde_json::{Value, json};
+    use solidcraft_engine::geom::Aabb3;
 
     use crate::scenario::Harness;
 
@@ -447,8 +526,9 @@ mod tests {
         panic!("{what}: not in a minute, now {}", high(h, tip));
     }
 
-    /// A steel block on the end of a rubber bar: forces on, it sinks until the bar holds it, comes after
-    /// the pointer and goes back; off, it is where the design has it, and nothing was saved.
+    /// A steel block on the end of a rubber bar, on a floor with its base: forces on, it lies there.
+    /// Without the floor it sinks until the bar holds it, comes after the pointer and goes back; off, it is
+    /// where the design has it, and nothing was saved.
     #[test]
     fn a_block_on_a_rubber_bar_sinks_until_the_bar_holds_it_and_is_pulled() {
         let mut h = Harness::new();
@@ -477,7 +557,18 @@ mod tests {
         let tip = h.app.session.doc.occurrences.last().unwrap().id;
         let (design, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
         run(&mut h, "motion.forces", json!({"on": true}));
+        for _ in 0..40 {
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let running = |h: &Harness| h.app.viewport.mechanics.running.as_ref().map(|r| (r.floor.is_some(), r.shown > 0));
+        let ground =
+            |h: &Harness, z: f64| super::super::ground_height(&h.app, Aabb3 { min: Vec3::new(-10.0, -4.0, z), max: Vec3::new(70.0, 4.0, 50.0) });
+        assert!((ground(&h, 30.0) - ground(&h, 0.0)).abs() < 0.1 && ground(&h, -5.0) > -1.0, "the shadow stays on it, whatever is lifted off it");
+        assert!(running(&h) == Some((true, true)) && high(&h, tip) > -0.5, "on the floor: {:?}, {}", running(&h), high(&h, tip));
+        run(&mut h, "motion.forces", json!({"floor": false}));
         until(&mut h, tip, "the block sinks", |z| z < -0.5);
+        assert_eq!(running(&h), Some((false, true)), "what it runs with changed, and it began again");
         // at rest once a second of pictures shows it nowhere else
         let mut last = f64::NAN;
         let mut rest = 0;

@@ -543,6 +543,10 @@ fn show_as_frame(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>, pre
     let current = preview.frames.as_ref().is_some_and(|f| Arc::ptr_eq(&f.design, &app.session.doc) && f.pending == app.session.pending_moves);
     if !current {
         end_frames(app, preview);
+        // over the design, not over where a drag left its parts
+        if app.session.kept_pose().is_some() {
+            app.session.end_play_preview();
+        }
         if app.session.drag_preview.is_some() {
             return false;
         }
@@ -1100,6 +1104,9 @@ pub(crate) fn play_pose(
 /// Show a step's pose: a frame of a drag when it has no poses of its own (no flexible
 /// subassembly) and the world can be placed, else as uncaptured moves and poses.
 fn show_pose(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>, preview: &mut StudyPreview, pose: StudyPose) {
+    if crate::viewport::forces::lead(app, &pose.0) {
+        return;
+    }
     match pose {
         (m, None) if app.session.pending_poses.is_none() && show_as_frame(app, saved, preview, &m) => {}
         (m, poses) => {

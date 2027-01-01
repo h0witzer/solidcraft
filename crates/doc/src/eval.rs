@@ -40390,7 +40390,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
+pub use cable_body::{cable_part_frame_salt, cable_sections, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
@@ -47507,7 +47507,7 @@ fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState>
     // Not held while the bodies are placed: copies of the evaluator may share the cache, and one
     // that finds it taken places its bodies afresh.
     let mut placed = cache.as_ref().map(|c| std::mem::take(&mut c.lock().unwrap_or_else(|e| e.into_inner()).designed)).unwrap_or_default();
-    let world = world_state_placed(doc, st, &mut placed, doc.placements_as_designed(), false);
+    let world = world_state_placed(doc, st, &mut placed, doc.placements_as_designed(), &Default::default(), false);
     if let Some(c) = &cache {
         c.lock().unwrap_or_else(|e| e.into_inner()).designed = placed;
     }
@@ -48682,7 +48682,7 @@ pub fn world_state_moved_reusing(
     moves: &std::collections::BTreeMap<u64, crate::Mat>,
     placed_before: &mut PlacedBodies,
 ) -> Result<ModelState> {
-    world_state_placed(doc, st, placed_before, doc.placements_moved(moves), true)
+    world_state_placed(doc, st, placed_before, doc.placements_moved(moves), moves, true)
 }
 
 /// Like [`world_state_moved_reusing`], but leaves superseded kernel forms untouched: used by
@@ -48693,22 +48693,42 @@ pub fn world_state_moved_reusing_keeping_forms(
     moves: &std::collections::BTreeMap<u64, crate::Mat>,
     placed_before: &mut PlacedBodies,
 ) -> Result<ModelState> {
-    world_state_placed(doc, st, placed_before, doc.placements_moved(moves), false)
+    world_state_placed(doc, st, placed_before, doc.placements_moved(moves), moves, false)
+}
+
+/// Where the bodies of cables tied to one part alone go with `moves`, that part's place being in
+/// `placements`: they are the design's own, and stand where the design has the part.
+fn carried_cables(
+    doc: &Document,
+    st: &ModelState,
+    placements: &[(u64, Vec<u64>, crate::Mat)],
+    moves: &std::collections::BTreeMap<u64, crate::Mat>,
+) -> std::collections::HashMap<String, crate::Mat> {
+    if moves.is_empty() || doc.cable_routes.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let goes = |b: &ModelBody| {
+        let on = doc.cable_of(b)?.carried_by().filter(|on| on.iter().any(|o| moves.contains_key(o)))?;
+        let now = placements.iter().find(|(_, path, _)| path == on).map(|(_, _, m)| m)?;
+        Some((b.name.clone(), crate::mat_mul(now, &crate::mat_inverse(&doc.placement_frame(on).ok()?)?)))
+    };
+    st.bodies.iter().filter_map(goes).collect()
 }
 
 /// The world with every occurrence where the design has it, without the poses flexible
 /// occurrences of linked subassemblies have: what evaluation builds on
 /// ([`Document::placements_as_designed`]). The world a design shows is [`world_state`].
 pub fn world_state_as_designed(doc: &Document, st: &ModelState) -> Result<ModelState> {
-    world_state_placed(doc, st, &mut PlacedBodies::default(), doc.placements_as_designed(), false)
+    world_state_placed(doc, st, &mut PlacedBodies::default(), doc.placements_as_designed(), &std::collections::BTreeMap::new(), false)
 }
 
-/// [`world_state_moved_reusing`] with the design's placements given.
+/// [`world_state_moved_reusing`] with the design's placements given, `moves` in them.
 fn world_state_placed(
     doc: &Document,
     st: &ModelState,
     placed_before: &mut PlacedBodies,
     placements: Vec<(u64, Vec<u64>, crate::Mat)>,
+    moves: &std::collections::BTreeMap<u64, crate::Mat>,
     release_superseded: bool,
 ) -> Result<ModelState> {
     if doc.occurrences.is_empty() {
@@ -48731,7 +48751,11 @@ fn world_state_placed(
         ..Default::default()
     };
     // A body moved in from another component keeps its place (its offset).
-    let body_matrix = |b: &ModelBody, m: &crate::Mat| doc.model_body_offset(b).map(|o| crate::mat_mul(m, o)).unwrap_or(*m);
+    let carried = carried_cables(doc, st, &placements, moves);
+    let body_matrix = |b: &ModelBody, m: &crate::Mat| {
+        let m = carried.get(&b.name).unwrap_or(m);
+        doc.model_body_offset(b).map(|o| crate::mat_mul(m, o)).unwrap_or(*m)
+    };
     // Every body placed elsewhere than its definition, placed on all cores: a large assembly
     // places hundreds of parts, each a B-rep transform.
     let mut jobs = Vec::new();

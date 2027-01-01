@@ -403,7 +403,6 @@ pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
-pub use eval::swept_cable_body;
 pub use eval::tab_slot::TabSlotJoint;
 pub use eval::tab_slot::TabSlotLeftOut;
 pub use eval::tab_slot::TabSlotReport;
@@ -436,6 +435,7 @@ pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{ThreadStartAsk, thread_start_in};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
+pub use eval::{cable_sections, swept_cable_body};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, part_frame, solved_shape};
 pub use eval::{patch_picks_kept, picks_to_keep, surface_edge_picks};

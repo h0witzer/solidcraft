@@ -5,6 +5,8 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use crate::Session;
+use cad_values::Vec3;
+use solidcraft_dynamics::Give;
 
 const STEP: f64 = 1.0 / 960.0;
 
@@ -80,6 +82,8 @@ fn a_part_only_a_soft_one_holds_can_move() {
     run(&mut s, "joint.create", json!({"type": "rigid", "a": on("Base", 0), "b": on("Bar", 0)}));
     run(&mut s, "joint.create", json!({"type": "rigid", "a": on("Bar", 60), "b": on("Tip", 60)}));
     run(&mut s, "soft.set", json!({"component": "Bar", "stiffness": 2}));
+    assert_eq!(run(&mut s, "motion.forces", json!({}))["floor"], json!(true), "the base stands on it");
+    run(&mut s, "motion.forces", json!({"floor": false}));
     let mut m = s.mechanism(STEP).unwrap();
     // nothing holds it here, for the soft bar runs in the window: it falls
     for _ in 0..96 {
@@ -114,4 +118,149 @@ fn a_position_drive_holds_its_joint() {
     }
     assert!(m.gone(&was) < 1e-4, "at rest: {} mm in a tenth of a second", m.gone(&was));
     assert_eq!(on["warnings"].as_array().map_or(0, Vec::len), warned + 1, "its effort limit is said to be left out: {on}");
+}
+
+/// Seconds of it, nothing pulling.
+fn after(m: &mut crate::cmd::motion_simulate::forces::Mechanism, seconds: f64) {
+    for _ in 0..(seconds / STEP) as usize {
+        m.step(&[]).unwrap();
+    }
+}
+
+#[test]
+fn what_hangs_swings_and_lands_only_on_a_floor_asked_for() {
+    let mut s = swinging();
+    let on = run(&mut s, "motion.forces", json!({}));
+    assert_eq!(on["floor"], json!(false), "the bar hangs lower than its frame");
+    let mut m = s.mechanism(STEP).unwrap();
+    assert!(m.over_floor().is_none());
+    // asked for, it is under the bar's end, which rests on it
+    let on = run(&mut s, "motion.forces", json!({"floor": true}));
+    assert_eq!((&on["on"], &on["floor"]), (&json!(true), &json!(true)));
+    m = s.mechanism(STEP).unwrap();
+    after(&mut m, 2.0);
+    assert!(m.over_floor().is_some_and(|d| d.abs() < 0.1), "{:?}", m.over_floor());
+    s.forces = Some(m.stand());
+    assert!((value(&run(&mut s, "motion.forces", json!({"on": true}))) - 60.0).abs() < 0.2);
+    // and it is asked for until it is not
+    run(&mut s, "motion.forces", json!({"on": false}));
+    assert_eq!(run(&mut s, "motion.forces", json!({"on": true}))["floor"], json!(true));
+}
+
+/// A leg in two pieces under a block: limp it folds, holding it carries the block, grounded or let go.
+#[test]
+fn joints_that_hold_stand_on_the_floor() {
+    let mut s = Session::default();
+    part(&mut s, "Hip", true, [60.0, 60.0, 30.0], [-30.0, -30.0, 110.0]);
+    part(&mut s, "Foot", false, [60.0, 60.0, 10.0], [-30.0, -30.0, 0.0]);
+    part(&mut s, "Shin", false, [10.0, 10.0, 50.0], [-5.0, -5.0, 10.0]);
+    part(&mut s, "Thigh", false, [10.0, 10.0, 50.0], [-5.0, -5.0, 60.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for (a, b, z) in [("Hip", "Thigh", 110), ("Thigh", "Shin", 60), ("Shin", "Foot", 10)] {
+        let at = |o: &str| json!({"occurrence": o, "point": [0, 0, z], "z": [0, 1, 0]});
+        run(&mut s, "joint.create", json!({"type": "revolute", "flip": true, "a": at(a), "b": at(b)}));
+    }
+    let hip = s.doc.occurrences.iter().find(|o| o.name.starts_with("Hip")).unwrap().id;
+    let high = |m: &crate::cmd::motion_simulate::forces::Mechanism| m.places.at(&m.poses(), hip)[3][2];
+    let (design, undo) = (s.doc.clone(), s.undo.len());
+    let on = run(&mut s, "motion.forces", json!({"hold": true, "loose": true}));
+    assert_eq!((&on["on"], &on["floor"], &on["hold"], &on["loose"]), (&json!(true), &json!(true), &json!(true), &json!(true)));
+    assert_eq!(on["moving"], json!(4), "the block is let go too");
+    let mut m = s.mechanism(STEP).unwrap();
+    after(&mut m, 3.0);
+    assert!(high(&m).abs() < 2.0, "it stands: the block is {} mm off", high(&m));
+    let was = m.poses();
+    after(&mut m, 0.5);
+    assert!(m.gone(&was) < 0.5, "and is at rest: {} mm", m.gone(&was));
+    // pressed down by a hand and let go, it gets up again and does not jump
+    let (body, stiff) = (m.places.body(hip).unwrap(), 1e4);
+    let to = m.poses()[body].0 + Vec3::new(8.0, 0.0, -25.0);
+    for _ in 0..960 {
+        let f = (to - m.guess()[body].0) * stiff;
+        let mut hand = Give { bodies: [Some(body), None], force: [[f.x, f.y, f.z, 0.0, 0.0, 0.0], [0.0; 6]], stiff: [[[[0.0; 6]; 6]; 2]; 2] };
+        (0..3).for_each(|i| hand.stiff[0][0][i][i] = stiff);
+        m.step(&[hand]).unwrap();
+    }
+    assert!(high(&m) < -15.0, "pressed: {} mm", high(&m));
+    let mut jumps = 0.0f64;
+    for _ in 0..1920 {
+        after(&mut m, STEP);
+        jumps = jumps.max(m.over_floor().unwrap());
+    }
+    assert!(jumps < 5.0, "let go, it jumps {jumps} mm");
+    assert!(high(&m).abs() < 2.0, "it is up again: {} mm off", high(&m));
+    // limp, the same leg folds to the floor
+    run(&mut s, "motion.forces", json!({"hold": false}));
+    m = s.mechanism(STEP).unwrap();
+    after(&mut m, 3.0);
+    assert!(high(&m) < -60.0, "{}", high(&m));
+    assert!(m.over_floor().is_some_and(|d| d > -1.0), "over the floor: {:?}", m.over_floor());
+    run(&mut s, "motion.forces", json!({"on": false}));
+    assert!(std::sync::Arc::ptr_eq(&design, &s.doc) && s.undo.len() == undo, "nothing of it is saved");
+    // without a floor nothing can be let go
+    assert!(s.execute("motion.forces", &json!({"floor": false, "loose": true})).is_err());
+    assert_eq!(run(&mut s, "motion.forces", json!({"floor": false}))["loose"], json!(false));
+}
+
+#[test]
+fn a_joint_that_holds_comes_back_and_goes_where_it_is_told() {
+    let mut s = swinging();
+    run(&mut s, "motion.forces", json!({"hold": true}));
+    let mut m = s.mechanism(STEP).unwrap();
+    let id = s.doc.assembly.joints[0].id;
+    let now = |m: &crate::cmd::motion_simulate::forces::Mechanism| m.stand().values.iter().find(|(j, _)| *j == id).unwrap().1[0].to_degrees();
+    after(&mut m, 2.0);
+    assert!((now(&m) - 60.0).abs() < 2.0, "{}", now(&m));
+    // as a study's step has it at 20 degrees
+    let mut other = swinging();
+    run(&mut other, "joint.drive", json!({"joint": "Hinge", "values": [20]}));
+    m.hold_at(&other.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect());
+    let (mut was, mut quickest) = (now(&m), 0.0f64);
+    for _ in 0..1920 {
+        after(&mut m, STEP);
+        quickest = quickest.max((now(&m) - was).abs() / STEP);
+        was = now(&m);
+    }
+    assert!(quickest < 250.0, "a step far off is gone to, not snapped to: {quickest} degrees a second");
+    assert!((now(&m) - 20.0).abs() < 2.0, "{}", now(&m));
+}
+
+/// Where a drag of a design with soft parts left the parts: shown, never saved, and put back by Undo.
+#[test]
+fn a_kept_pose_is_shown_until_undo_or_captured() {
+    let mut s = swinging();
+    let mut posed = (*s.doc).clone();
+    let bar = s.doc.occurrences.iter().find(|o| !o.grounded).unwrap().id;
+    let (design, undo) = (s.doc.clone(), s.undo.len());
+    // the bar at 30 degrees, as a drag's last frame has it
+    let to = {
+        let mut other = swinging();
+        run(&mut other, "joint.drive", json!({"joint": "Hinge", "values": [30]}));
+        other.doc.clone()
+    };
+    posed.assembly.joints[0].values.clone_from(&to.assembly.joints[0].values);
+    posed.occurrences.iter_mut().find(|o| o.id == bar).unwrap().transform = to.occurrences.iter().find(|o| o.id == bar).unwrap().transform;
+    let (world, posed) = (s.world_state().unwrap(), std::sync::Arc::new(posed));
+    let keep = |s: &mut Session| s.keep_pose(world.clone(), posed.clone());
+    keep(&mut s);
+    assert!(s.kept_pose().is_some() && s.drag_moves().keys().eq([&bar]));
+    assert!(std::sync::Arc::ptr_eq(&design, &s.doc) && s.undo.len() == undo, "nothing of it is saved");
+    // forces go on from there, its joint too, and off it is there again
+    run(&mut s, "motion.forces", json!({"on": true}));
+    let first = s.mechanism(STEP).unwrap().stand().values.iter().find(|(j, _)| *j == s.doc.assembly.joints[0].id).unwrap().1[0].to_degrees();
+    assert!((first - 30.0).abs() < 1e-6, "{first}");
+    run(&mut s, "motion.forces", json!({"on": false}));
+    assert!(s.kept_pose().is_some() && s.drag_moves().keys().eq([&bar]));
+    assert_eq!(run(&mut s, "edit.undo", json!({}))["undone"], json!("Drag"));
+    assert!(s.kept_pose().is_none() && s.drag_moves().is_empty() && s.undo.len() == undo && std::sync::Arc::ptr_eq(&design, &s.doc));
+    keep(&mut s);
+    run(&mut s, "component.revert_position", json!({}));
+    assert!(s.kept_pose().is_none() && s.undo.len() == undo);
+    keep(&mut s);
+    run(&mut s, "component.capture_position", json!({}));
+    assert!(s.kept_pose().is_none() && s.undo.len() == undo + 1);
+    let (joint, at) = (&s.doc.assembly.joints[0], s.doc.occurrences.iter().find(|o| o.id == bar).unwrap().transform);
+    assert!((joint.values[0].to_degrees() - 30.0).abs() < 1e-9 && at == posed.occurrences.iter().find(|o| o.id == bar).unwrap().transform);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(std::sync::Arc::ptr_eq(&design, &s.doc), "one step");
 }

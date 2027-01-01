@@ -1595,7 +1595,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(Item::sep());
     }
-    v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
+    v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty() || app.session.kept_pose().is_some()));
     v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty()));
     v
 }
@@ -1778,7 +1778,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.finishSketch", "Finish Sketch", "finish"));
         v.push(act("ui.cancelSketch", "Cancel Sketch", "sketch_cancel"));
         v.push(Item::sep());
-        v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
+        v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty() || app.session.kept_pose().is_some()));
         v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty()));
         return v;
     }
@@ -2041,7 +2041,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // carry the same entry (#27137).
         v.push(cmd(app, "inspect.measure", "Measure"));
         v.push(Item::sep());
-        v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
+        v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty() || app.session.kept_pose().is_some()));
         v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty()));
         v.push(Item::sep());
         v.push(act("ui.origin", if app.origin_shown() { "Hide Origin" } else { "Show Origin" }, "origin"));
@@ -2903,6 +2903,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             cmd(app, "component.capture_position", "Capture Position")
                 .on(moved || joints.iter().any(|j| j.kind != solidcraft_engine::doc::joints::JointKind::Rigid)),
             cmd(app, "component.revert_position", "Revert Position").on(moved
+                || app.session.kept_pose().is_some()
                 || app.session.uncaptured_joint_count() > 0
                 || joints.iter().any(|j| j.captured.is_some() && j.kind != solidcraft_engine::doc::joints::JointKind::Rigid)),
         ];

@@ -145,9 +145,11 @@ fn play_preview(app: &SolveApp) -> Option<&solidcraft_engine::PlayPreview> {
 }
 
 /// A study is being played as a preview (`motion.play` with `preview`): nothing under the pointer
-/// lights up, as during a joint drag, so its steps pick nothing from the moving parts.
+/// lights up, as during a joint drag, so its steps pick nothing from the moving parts. Parts a drag
+/// left where they are shown ([`solidcraft_engine::Session::keep_pose`]) rest: they light up, unless
+/// forces move them.
 pub(crate) fn playing_preview(app: &SolveApp) -> bool {
-    play_preview(app).is_some()
+    play_preview(app).is_some_and(|p| p.pose.is_none() || app.session.forces.is_some())
 }
 
 /// The motions for this frame of the drag under way (`motions`: the last frame's), its bodies

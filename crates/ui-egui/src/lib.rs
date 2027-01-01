@@ -3922,6 +3922,7 @@ impl SolveApp {
         if forms_prototype::start_from_header(self, id) {
             return;
         }
+        joint_drag::put_back(self, id);
         self.viewport.edit_dimensions = None;
         self.viewport.edit_feature = None;
         // A held drag of a feature value is given up, so its release changes nothing (#6642).

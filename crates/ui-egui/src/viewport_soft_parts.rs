@@ -10,6 +10,7 @@
 //! moving layer. A part that has come to rest costs nothing until something that holds it moves, or the
 //! pointer takes hold of it and pulls ([`start`]).
 //! The stiff parts in a contact set with it go to the thread as their own meshes: it gives way to them.
+//! Stiff cables that run over joints are drawn here too, along their routes ([`super::laid_cables`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -26,6 +27,7 @@ use solidcraft_engine::geom::{Aabb3, Mesh};
 use solidcraft_viewport::vec::Vec3Ops;
 
 use super::forces::{Lead, Order};
+use super::laid_cables::{self, Laid};
 use super::{GpuScene, Pos2, Proj, SolveApp, c4, forces, look_color};
 use crate::gpu::{BlockBuilder, BlockBytes, MovingLayer, PaletteIndex, SceneBlock, SceneSlot};
 
@@ -258,6 +260,7 @@ pub(crate) struct SoftParts {
     /// The design and model they were found in.
     of: Option<(Arc<Document>, Arc<ModelState>)>,
     live: BTreeMap<u64, Live>,
+    laid: Vec<Laid>,
     known: Vec<(u64, Known)>,
     pulled: Option<Pulled>,
     /// The bodies drawn bent this frame, which the model scene leaves out.
@@ -359,6 +362,8 @@ pub(super) fn measured(app: &SolveApp) -> bool {
 pub(super) fn led_by(app: &SolveApp, mut by: impl FnMut(&[SoftHold], &[u64]) -> Lead) {
     for l in app.viewport.soft_parts.live.values() {
         if l.runner.told(|t| matches!(t.part, Some(Ok(_)))) {
+            // it starts where its holders are shown now, which may be far from where they were last
+            l.runner.hold(&places(app, &l.holds, &l.others));
             let lead = by(&l.holds, &l.others);
             l.runner.told(|t| t.lead = Some(lead));
             l.runner.told.1.notify_all();
@@ -379,6 +384,9 @@ pub(crate) fn drawn(app: &SolveApp) -> &BTreeSet<String> {
 /// Body `name` bent as it is drawn, in the app's own terms: faces, edges and millimeters.
 pub(crate) fn mesh(app: &SolveApp, name: &str) -> Option<Arc<Mesh>> {
     let s = &app.viewport.soft_parts;
+    if let Some(l) = s.laid.iter().find(|l| l.body == name && s.drawn.contains(name)) {
+        return Some(l.mesh.clone());
+    }
     let l = s.drawn.contains(name).then(|| s.live.values().find(|l| l.body == name)).flatten()?;
     let (part, bent) = l.runner.told(|t| (t.part.clone(), t.bent.clone()));
     let (Some(Ok(part)), Some(bent)) = (part, bent) else { return None };
@@ -397,6 +405,9 @@ pub(crate) fn mesh(app: &SolveApp, name: &str) -> Option<Arc<Mesh>> {
 /// The box around body `name` bent as it is drawn: without its mesh being made for it.
 pub(crate) fn bounds(app: &SolveApp, name: &str) -> Option<Aabb3> {
     let s = &app.viewport.soft_parts;
+    if let Some(l) = s.laid.iter().find(|l| l.body == name && s.drawn.contains(name)) {
+        return Some(l.bounds);
+    }
     let l = s.drawn.contains(name).then(|| s.live.values().find(|l| l.body == name)).flatten()?;
     l.runner.told(|t| t.bent.as_ref().map(|b| b.bounds))
 }
@@ -428,6 +439,9 @@ pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
         for l in s.live.values() {
             l.runner.hold(&places(app, &l.holds, &l.others));
         }
+        for l in &mut s.laid {
+            l.follow(&app.session.doc, &|o| shown_at(app, o));
+        }
         for l in s.live.values_mut() {
             if let (false, Some(Err(cannot))) = (l.refused, l.runner.told(|t| t.part.clone())) {
                 l.refused = true;
@@ -435,7 +449,7 @@ pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
             }
         }
         draw(app, &mut s, free);
-    } else if !s.live.is_empty() || s.of.is_some() {
+    } else if s.of.is_some() {
         s = SoftParts { key: s.key, known: std::mem::take(&mut s.known), ..SoftParts::default() };
     }
     app.viewport.soft_parts = s;
@@ -443,15 +457,20 @@ pub(crate) fn follow(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
 
 /// Where a placement is in the frame shown: a preview's, else a drag's or a study's, over the
 /// moves not captured, over the design.
-pub(super) fn shown_at(app: &SolveApp, occurrence: u64) -> Mat {
+pub(crate) fn shown_at(app: &SolveApp, occurrence: u64) -> Mat {
     let s = &app.session;
     let still = BTreeMap::new();
     let (doc, dragged, pending) = app.preview.posed().map_or_else(|| (&*s.doc, s.drag_moves(), &s.pending_moves), |posed| (posed, &still, &still));
+    placed_at(doc, occurrence, |o| dragged.get(&o).or_else(|| pending.get(&o)))
+}
+
+/// Where a placement is in the world, each one on the way up to it where `moved` has it in its parent.
+pub(super) fn placed_at<'a>(doc: &'a Document, occurrence: u64, moved: impl Fn(u64) -> Option<&'a Mat>) -> Mat {
     let mut m = IDENTITY;
     let mut at = doc.occurrences.iter().find(|o| o.id == occurrence);
     for _ in 0..solidcraft_engine::doc::MAX_PLACEMENT_DEPTH {
         let Some(o) = at else { break };
-        m = mat_mul(dragged.get(&o.id).or_else(|| pending.get(&o.id)).unwrap_or(&o.transform), &m);
+        m = mat_mul(moved(o.id).unwrap_or(&o.transform), &m);
         at = if o.parent == 0 { None } else { doc.occurrence_of(o.parent) };
     }
     m
@@ -531,6 +550,7 @@ fn find(app: &SolveApp, ctx: &egui::Context, s: &mut SoftParts) {
         };
         s.live.insert(id, live);
     }
+    s.laid = laid_cables::of(&doc, &model, &own);
     s.of = Some((doc, model));
     s.built = 0;
 }
@@ -666,6 +686,18 @@ fn draw(app: &SolveApp, s: &mut SoftParts, free: bool) {
     let (mut drawn, mut due) = (BTreeSet::new(), Vec::new());
     let model = s.of.as_ref().map(|(_, m)| m.clone());
     if free {
+        for l in s.laid.iter_mut().filter(|l| l.serial > 0 && app.body_drawn(&l.body)) {
+            let Some(body) = model.as_ref().and_then(|m| m.body(&l.own)) else { continue };
+            let paint = Paint::of(app, &mut scene, body);
+            let mut made = std::collections::hash_map::DefaultHasher::new();
+            (&paint, l.serial).hash(&mut made);
+            let made = made.finish();
+            (&l.body, made).hash(&mut h);
+            drawn.insert(l.body.clone());
+            if l.block.as_ref().is_none_or(|(of, _)| *of != made) {
+                l.block = Some((made, l.bytes(paint.own, paint.ink)));
+            }
+        }
         for (id, l) in s.live.iter_mut().filter(|(_, l)| app.body_drawn(&l.body)) {
             let (part, bent) = l.runner.told(|t| (t.part.clone(), t.bent.clone()));
             let (Some(Ok(part)), Some(bent)) = (part, bent) else { continue };
@@ -705,6 +737,11 @@ fn draw(app: &SolveApp, s: &mut SoftParts, free: bool) {
     for (id, l) in s.live.iter().filter(|(_, l)| drawn.contains(&l.body)) {
         let mut of = std::collections::hash_map::DefaultHasher::new();
         ("soft part", id).hash(&mut of);
+        scene.blocks.extend(l.block.as_ref().map(|(_, bytes)| SceneBlock { key: of.finish(), bytes: bytes.clone() }));
+    }
+    for l in s.laid.iter().filter(|l| drawn.contains(&l.body)) {
+        let mut of = std::collections::hash_map::DefaultHasher::new();
+        ("laid cable", &l.own).hash(&mut of);
         scene.blocks.extend(l.block.as_ref().map(|(_, bytes)| SceneBlock { key: of.finish(), bytes: bytes.clone() }));
     }
     s.built = if drawn.is_empty() { 0 } else { key };

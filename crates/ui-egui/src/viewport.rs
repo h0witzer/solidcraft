@@ -81,6 +81,8 @@ mod drag_layer;
 pub(crate) mod forces;
 #[path = "viewport_joint_motions.rs"]
 pub(crate) mod joint_motions;
+#[path = "viewport_laid_cables.rs"]
+mod laid_cables;
 #[path = "viewport_soft_parts.rs"]
 pub(crate) mod soft_parts;
 
@@ -6658,7 +6660,13 @@ fn frame_bounds(app: &SolveApp, corners: impl Iterator<Item = Vec3>) -> solidcra
 fn ground_height(app: &SolveApp, bounds: solidcraft_engine::geom::Aabb3) -> f64 {
     // Raised bodies cast onto the origin. Keep the plane below lower bodies, and
     // retain the former floating ground when requested.
-    let ground = if app.preferences.ground_shadow_follows_model { bounds.min.z } else { bounds.min.z.min(0.0) };
+    let level = app.cam.to_frame(Vec3::Z).z > 1.0 - 1e-9;
+    let ground = match forces::floor(app).filter(|_| level) {
+        // what is lifted off the floor leaves its shadow there
+        Some(floor) => floor,
+        None if app.preferences.ground_shadow_follows_model => bounds.min.z,
+        None => bounds.min.z.min(0.0),
+    };
     ground - 1e-3 * (1.0 + bounds.diagonal())
 }
 
@@ -16495,6 +16503,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::dialogs_assembly::joint_glyphs(app, &painter, &proj, &marker_frames);
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
+    forces::card(app, ui, rect);
     paint_lost_sources(app, &painter, &proj);
     overlays(app, &painter, &proj);
     crate::browser::dims_overlay(app, &painter, &proj);

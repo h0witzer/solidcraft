@@ -445,6 +445,12 @@ fn sketch_edit_untouched(s: &Session) -> bool {
 }
 
 fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
+    // A drag of a design with soft parts saved nothing and has no step: where it left them goes first.
+    if s.forces.is_none() && s.kept_pose().is_some() {
+        s.end_play_preview();
+        s.revision += 1;
+        return reply("edit.undo", crate::schema::edit::UndoResult { undone: "Drag".into(), undone_steps: None, param_warnings: Vec::new() });
+    }
     // Edit Sketch adds no undo step, so with nothing done in the sketch, Undo would go on to the
     // step before it and take the last feature back (#29572): it closes the editing instead.
     if sketch_edit_untouched(s) {

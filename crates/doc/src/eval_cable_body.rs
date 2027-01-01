@@ -292,6 +292,65 @@ pub fn swept_ribbon_body(path: &[kernel::PathSeg], lay: &Lay, width: f64, thickn
     Ok(kernel::loft_along_centerline(&sections, path, false)?)
 }
 
+/// Around a round cable drawn by its sections ([`cable_sections`]): this many corners, and one section
+/// in every so much of a bend (rad).
+const AROUND: usize = 12;
+const BEND: f64 = std::f64::consts::PI / 15.0;
+
+/// The cable of `route` laid as its body would be were its parts where `at` puts them (by their
+/// occurrence paths), for drawing it while they move: the corners of the sections across it, one
+/// after the other along it. A ribbon's are its four edges; a round cable's go around it.
+pub fn cable_sections(doc: &Document, route: &CableRoute, corner_radius: Option<f64>, at: &dyn Fn(&[u64]) -> Mat) -> Result<Vec<Vec<Vec3>>> {
+    let turned = |a: &RouteAnchor, v: Vec3| crate::apply_vector(&at(&a.occurrence), v);
+    let placed: Vec<(Vec3, Option<Vec3>)> =
+        route.anchors.iter().map(|a| (crate::apply_point(&at(&a.occurrence), a.point), a.direction.map(|d| turned(a, d)))).collect();
+    if let Some(RouteSection::Ribbon { width, thickness }) = route.section {
+        let normals: Vec<Option<Vec3>> = route.anchors.iter().map(|a| a.normal.map(|n| turned(a, n))).collect();
+        let (_, lay) = laid_ribbon(route, &placed, &normals, corner_radius, &mut None)?;
+        let sections = lay.stations(RIBBON_SECTION_TURN, width.max(thickness)).ok_or_else(|| invalid("the ribbon's sections"))?;
+        let corners = |s: Station| {
+            [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(w, t)| s.point + (s.width * (w * width) + s.normal * (t * thickness)) * 0.5)
+        };
+        return Ok(sections.into_iter().map(|s| corners(s).to_vec()).collect());
+    }
+    let radius = route.od.filter(|d| *d > 0.0).ok_or_else(|| invalid("the cable has no diameter"))? / 2.0;
+    let path = match &route.lengths {
+        Some(lengths) => solved(doc, route, &placed, lengths, None, None)?,
+        None => laid(route, &placed, corner_radius)?.0,
+    };
+    // its points and the way it goes there, a corner with the way halfway round it
+    let mut line: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut on = |p: Vec3, t: Vec3| match line.last_mut() {
+        Some((q, s)) if (*q - p).len() < 1e-6 => *s = (*s + t).unit().map_or(t, |u| *u),
+        _ => line.push((p, t)),
+    };
+    for seg in &path {
+        let Some((first, last)) = seg.tangents() else { continue };
+        on(seg.start(), first);
+        if let kernel::PathSeg::Arc { a, center, axis, angle } = seg {
+            let steps = (angle.abs() / BEND).ceil().max(1.0) as usize;
+            for k in 1..steps {
+                let by = angle * k as f64 / steps as f64;
+                on(cad_geom::path::rotate_about(*a, *center, *axis, by), cad_geom::path::rotate_about(first, Vec3::ZERO, *axis, by));
+            }
+        }
+        on(seg.end(), last);
+    }
+    let mut out = Vec::with_capacity(line.len());
+    let mut side = line.first().and_then(|(_, t)| t.any_perp().unit()).ok_or_else(|| invalid("the cable has no length"))?;
+    for (p, t) in line {
+        // carried along without a turn about the cable
+        side = (side - t * side.dot(t)).unit().or_else(|| t.any_perp().unit()).unwrap_or(side);
+        let up = t.cross(side);
+        let corner = |k: usize| {
+            let (sin, cos) = (std::f64::consts::TAU * k as f64 / AROUND as f64).det_sin_cos();
+            p + (side * cos + up * sin) * radius
+        };
+        out.push((0..AROUND).map(corner).collect());
+    }
+    Ok(out)
+}
+
 /// A flat cable's face normal at anchor `a` in the world, where its part is placed (of any
 /// length), or `None`: the anchor holds none, or its part is not placed (the anchor's point says
 /// so first).

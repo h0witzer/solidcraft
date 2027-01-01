@@ -339,19 +339,33 @@ pub struct SimulationSample {
 }
 
 /// Turn forces on or off: on, the assembly runs by itself in the window under its weight, its soft
-/// parts and its joints' dampers; off, everything is where the design has it.
+/// parts and its joints' dampers, over a floor; off, everything is where the design has it.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ForcesParams {
-    /// Default: the other of what it is.
+    /// Default: the other of what it is, or on when another parameter is given.
     #[serde(default)]
     pub on: Option<bool>,
+    /// The parts land, stand and slide on a level floor under all of them (under the origin if they are
+    /// higher). Kept until set again; on at first.
+    #[serde(default)]
+    pub floor: Option<bool>,
+    /// Every joint springs back to where it was when forces came on. Kept until set again; off at first.
+    #[serde(default)]
+    pub hold: Option<bool>,
+    /// Grounded parts are let go and stand on the floor. Kept until set again; off at first.
+    #[serde(default)]
+    pub loose: Option<bool>,
 }
 
 /// What `motion.forces` returns.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ForcesResult {
     pub on: bool,
+    /// What it runs with, now or the next time: a floor, joints that hold, grounded parts let go.
+    pub floor: bool,
+    pub hold: bool,
+    pub loose: bool,
     /// How many rigid groups can move.
     pub moving: usize,
     /// Where the running mechanism has the joints now (degrees, mm).

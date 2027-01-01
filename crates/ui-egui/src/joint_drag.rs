@@ -31,6 +31,10 @@
 //! the grabbed point along with the pointer, the part's axis turned with it, measured on a sphere
 //! at least the part's size. The point alone leaves the part free to spin about the line through
 //! the pivot and the point, and a grab near the pivot would turn it far for a small move.
+//!
+//! In a design with soft parts a drag is play: letting go applies nothing, the parts stay shown where
+//! the last frame had them (`Session::keep_pose`), and the next drag goes on from there. Undo puts them
+//! back, Capture Position writes them into the design.
 
 use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,8 +47,9 @@ use solidcraft_engine::doc::joints::JointKind;
 use solidcraft_engine::doc::{Document, Mat, ModelState, apply_point, apply_vector, joints, mat_inverse, mat_mul};
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::moved_between as moves;
 use solidcraft_engine::schema::joints::ExpressionStop;
-use solidcraft_engine::{ComputedCommands, DragPreview};
+use solidcraft_engine::{ComputedCommands, DragPreview, Sel};
 
 use crate::SolveApp;
 use crate::viewport::Proj;
@@ -234,7 +239,7 @@ fn on_the_design(app: &SolveApp) -> bool {
     }
     !s.pending_moves.is_empty()
         || s.doc.assembly.joints.iter().filter(|j| !j.kind.dofs().is_empty()).count() > solidcraft_engine::cmd::MAX_REACH_JOINTS
-        || app.viewport.joint_handles.is_some()
+        || (app.viewport.joint_handles.is_some() && !s.doc.any_soft())
         || (s.active_component != 0 && s.active_occurrence_path.is_some())
 }
 
@@ -353,7 +358,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     // is drawn (#25873). So is one a study's step shows elsewhere.
     let placed = app.session.shown_document();
     let Some(local) = mat_inverse(&world_of(&placed, occurrence, &shown_path)).map(|inv| apply_point(&inv, at)) else { return false };
-    let pointer = match shown_to_solve(&s.doc, occurrence, &[], &shown_path) {
+    let pointer = match shown_to_solve(s.kept_pose().unwrap_or(&s.doc), occurrence, &[], &shown_path) {
         Some(to_solve) => apply_point(&to_solve, at),
         None => at,
     };
@@ -370,42 +375,49 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let revision = app.session.design_revision();
     // A study's step shown (`motion.play` with `preview`) ends here: the frames say where the parts
     // are over the design's world, and over the step's each part it had moved was moved twice.
-    app.session.end_play_preview();
+    let started = (!on_the_design(app)).then(|| starts_from(app));
+    if started.is_none() {
+        app.session.end_play_preview();
+    }
     let s = &app.session;
-    let frames = if on_the_design(app) {
-        Frames::Applied { step: None, behind: false }
-    } else if s.doc.contact_stops_joints() {
-        // The frames run on a copy of the session as it is now; should it take no commands, on
-        // the design, as before.
-        match s.scratch().compute_commands(&[], None) {
-            Ok(frames) => Frames::Checked(Box::new(Checked {
+    let frames = if let Some((world, pose)) = started {
+        if s.doc.contact_stops_joints() {
+            // The frames run on a copy of the session as it is now; should it take no commands, on
+            // the design, as before.
+            let mut copy = s.scratch();
+            copy.doc = pose.clone();
+            match copy.compute_commands(&[], None) {
+                Ok(frames) => Frames::Checked(Box::new(Checked {
+                    design: s.doc.clone(),
+                    document_id: s.document_id.clone(),
+                    revision,
+                    world,
+                    pending: s.pending_moves.clone(),
+                    frames,
+                    behind: false,
+                    reported: BTreeSet::new(),
+                    observed: None,
+                    error: None,
+                })),
+                Err(_) => Frames::Applied { step: None, behind: false },
+            }
+        } else {
+            Frames::Shown(Box::new(Shown {
                 design: s.doc.clone(),
                 document_id: s.document_id.clone(),
                 revision,
-                world: crate::open_meshing::session_world(s),
+                world,
                 pending: s.pending_moves.clone(),
-                frames,
-                behind: false,
+                pose: (*pose).clone(),
+                last: None,
+                carry: joints::FrameCarry::default(),
                 reported: BTreeSet::new(),
                 observed: None,
                 error: None,
-            })),
-            Err(_) => Frames::Applied { step: None, behind: false },
+            }))
         }
     } else {
-        Frames::Shown(Box::new(Shown {
-            design: s.doc.clone(),
-            document_id: s.document_id.clone(),
-            revision,
-            world: crate::open_meshing::session_world(s),
-            pending: s.pending_moves.clone(),
-            pose: (*s.doc).clone(),
-            last: None,
-            carry: joints::FrameCarry::default(),
-            reported: BTreeSet::new(),
-            observed: None,
-            error: None,
-        }))
+        Frames::Applied { step: None, behind: false }
     };
     // The face under the pointer is not lit from here on (#5137): gone now rather than when the
     // frame gets to it, so the drag's first frame is already drawn by moving the bodies.
@@ -465,12 +477,6 @@ pub(crate) fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelStat
 /// Every joint's values in `doc`.
 fn values(doc: &Document) -> BTreeMap<u64, Vec<f64>> {
     doc.assembly.joints.iter().map(|j| (j.id, j.values.clone())).collect()
-}
-
-/// The occurrences `pose` places otherwise than `design`, and where (in their parents).
-fn moves(design: &Document, pose: &Document) -> BTreeMap<u64, Mat> {
-    let mine: BTreeMap<u64, &Mat> = design.occurrences.iter().map(|o| (o.id, &o.transform)).collect();
-    pose.occurrences.iter().filter(|o| mine.get(&o.id).is_some_and(|m| **m != o.transform)).map(|o| (o.id, o.transform)).collect()
 }
 
 /// What a frame reaches for with the pointer at `target` in the drag's plane, the part placed by
@@ -795,9 +801,19 @@ pub fn behind(app: &SolveApp) -> bool {
 /// again at the command's full effort ended elsewhere wherever the pointer was out of reach: on a
 /// ball joint's cone it slid on along the edge, 10 degrees past what the view showed. A drag
 /// with contact sets on takes the design its frames reached on its copy ([`accept`]); one whose
-/// frames ran on the design has it there already.
+/// frames ran on the design has it there already. In a design with soft parts nothing is applied:
+/// the parts stay shown where they are.
 pub fn end(app: &mut SolveApp) {
     let Some(d) = app.viewport.joint_drag.take() else { return };
+    let posed = match &d.frames {
+        Frames::Shown(sh) if Arc::ptr_eq(&sh.design, &app.session.doc) => Some((&sh.world, Arc::new(sh.pose.clone()))),
+        Frames::Checked(ch) if Arc::ptr_eq(&ch.design, &app.session.doc) => Some((&ch.world, ch.frames.computed_doc().clone())),
+        _ => None,
+    };
+    if let Some((world, pose)) = posed.filter(|_| app.session.doc.any_soft()) {
+        keep(app, world.clone(), pose);
+        return;
+    }
     let shown_frame = app.session.drag_preview.take();
     let at = apply_point(&world_of(&app.session.doc, d.occurrence, &d.path), d.local);
     let sh = match d.frames {
@@ -820,6 +836,37 @@ pub fn end(app: &mut SolveApp) {
     }
     app.session.drag_preview = shown_frame;
     release(app, "joint.reach", params, (sh.design, sh.world, sh.pending));
+}
+
+/// The world a drag's frames move the parts of, and the pose it starts in: the design's, or where the
+/// drag before left the parts of a design with soft ones, which stays shown until a frame moves them on.
+pub(crate) fn starts_from(app: &mut SolveApp) -> (Arc<ModelState>, Arc<Document>) {
+    let s = &mut app.session;
+    if let (Some(kept), Some(pose)) = (&s.play_preview, s.kept_pose()) {
+        return (kept.world.clone(), pose.clone());
+    }
+    s.end_play_preview();
+    (crate::open_meshing::session_world(s), s.doc.clone())
+}
+
+/// Leave the parts shown where a drag of a design with soft ones has them, and say so the first time.
+pub(crate) fn keep(app: &mut SolveApp, world: Arc<ModelState>, pose: Arc<Document>) {
+    let told = app.session.kept_pose().is_some();
+    app.session.keep_pose(world, pose);
+    if !told && app.session.kept_pose().is_some() {
+        app.set_localized_status(crate::tr!(app, "soft.posed").to_owned(), false);
+    }
+}
+
+/// An edit starts from the design: where drags left the parts is only shown, and a point picked on a part
+/// there is not where the design has it. A command `id` that only looks or moves leaves them.
+pub(crate) fn put_back(app: &mut SolveApp, id: &str) {
+    let looks = ["edit.", "inspect.", "motion.", "ui.", "view."].iter().any(|kind| id.starts_with(kind)) || id.ends_with("_position");
+    if looks || app.session.forces.is_some() || app.session.kept_pose().is_none() {
+        return;
+    }
+    app.session.end_play_preview();
+    app.session.selection.retain(|s| !matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }));
 }
 
 /// The one command a drag's release applies, still computing off the window thread. The view
@@ -1052,6 +1099,7 @@ pub fn cancel(app: &mut SolveApp) -> bool {
     app.viewport.joint_drag = None;
     app.session.drag_preview = None;
     app.viewport.joint_motions = None;
+    app.session.show_kept_pose();
     true
 }
 
@@ -2712,6 +2760,76 @@ mod tests {
         assert!(slot_of(&h, "Wire") != 0 && slot_of(&h, "Loop") != 0, "both are in the scene");
         assert_eq!((moved("Wire"), moved("Loop"), motions.len()), (true, false, 2), "the arm and its own wire");
         release(&mut h, b);
+    }
+
+    /// In a design with soft parts a drag is play: letting go saves nothing and has nothing built, the
+    /// next one goes on from there, Escape goes back to where that began and Undo to the design. Capture
+    /// Position keeps it. A stiff cable from part to part is drawn along its route all the while.
+    #[test]
+    fn a_drag_beside_a_soft_part_saves_nothing_and_the_next_goes_on_from_there() {
+        let (mut h, end, a, b) = hinged_arm();
+        for (id, p) in [
+            ("component.activate", json!({"component": "root"})),
+            ("component.create", json!({"name": "Strap"})),
+            ("solid.box", json!({"length": 40, "width": 5, "height": 2, "corner": [-60, -60, 0]})),
+            ("component.activate", json!({"component": "root"})),
+            ("soft.set", json!({"component": "Strap", "stiffness": 2})),
+        ] {
+            run(&mut h, id, p);
+        }
+        let on = |o: &str, x: i32| json!({"occurrence": o, "point": [x, 0, 10]});
+        run(&mut h, "route.create", json!({"name": "Loop", "od": 1, "anchors": [on("Base", -5), on("Arm", 25)]}));
+        run(&mut h, "route.body", json!({"route": "Loop", "body_name": "Loop"}));
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        h.frames(3);
+        let doc = h.app.session.doc.clone();
+        let (undo, arm) = (h.app.session.undo.len(), doc.find_component("Arm").and_then(|c| doc.occurrence_of(c)).map(|o| o.id).expect("the arm"));
+        let at = |h: &Harness| apply_point(&crate::viewport::soft_parts::shown_at(&h.app, arm), end);
+        let unsaved = |h: &Harness| std::sync::Arc::ptr_eq(&doc, &h.app.session.doc) && h.app.session.undo.len() == undo && h.app.released.is_none();
+        let (up, half) = (Vec3::new(0.0, 55.0, 10.0), Vec3::new(38.9, 38.9, 10.0));
+        let c = screen(&mut h, half);
+        press_and_move(&mut h, a, b);
+        release(&mut h, b);
+        h.frames(2);
+        assert!(at(&h).dist(up) < 0.5 && unsaved(&h), "the arm stays where it was left, {:?}, and nothing is saved", at(&h));
+        assert!(!crate::viewport::joint_motions::playing_preview(&h.app), "and lights up again under the pointer");
+        let tied = |h: &Harness, p: Vec3| {
+            let cable = crate::viewport::soft_parts::mesh(&h.app, "Loop").expect("the cable is drawn with the soft parts");
+            cable.positions.iter().map(|q| q.dist(p)).fold(f64::INFINITY, f64::min) < 1.0
+        };
+        assert!(tied(&h, Vec3::new(0.0, 25.0, 10.0)) && tied(&h, Vec3::new(-5.0, 0.0, 10.0)), "the cable is tied to both parts where they are");
+        press_and_move(&mut h, b, c);
+        assert!(at(&h).dist(half) < 0.5, "the next drag takes it on from there: {:?}", at(&h));
+        escape(&mut h);
+        release(&mut h, c);
+        h.frames(2);
+        assert!(at(&h).dist(up) < 0.5 && unsaved(&h), "Escape goes back to where it began: {:?}", at(&h));
+        press_and_move(&mut h, b, c);
+        release(&mut h, c);
+        h.frames(2);
+        assert!(at(&h).dist(half) < 0.5 && unsaved(&h));
+        assert!(h.app.issue_report.steps.iter().all(|s| s["command"] != "joint.reach"), "no command ran");
+        run(&mut h, "edit.undo", json!({}));
+        h.frames(2);
+        assert!(at(&h).dist(end) < 1e-9 && unsaved(&h), "Undo shows the design");
+        press_and_move(&mut h, a, b);
+        release(&mut h, b);
+        super::put_back(&mut h.app, "inspect.measure");
+        assert!(at(&h).dist(up) < 0.5, "what only looks leaves it");
+        h.app.session.selection = vec![Sel::Face { body: "Loop".into(), index: 0, point: up }];
+        super::put_back(&mut h.app, "sketch.create");
+        assert!(at(&h).dist(end) < 1e-9 && h.app.session.selection.is_empty() && unsaved(&h), "an edit starts from the design");
+        press_and_move(&mut h, a, b);
+        release(&mut h, b);
+        run(&mut h, "component.capture_position", json!({}));
+        assert!(arm_at(&h, end).dist(up) < 0.5 && h.app.session.undo.len() == undo + 1, "captured, it is the design's");
     }
 
     /// #6325: on a GPU viewport the frames of a drag move the arm on the GPU. The world shown
