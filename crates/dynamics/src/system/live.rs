@@ -641,7 +641,7 @@ impl Live {
         let mut d = start.unwrap_or_else(|| vec![[0.0; 6]; push.len()]);
         let mut y = self.guess.clone();
         let mut taken: Option<Taken> = None;
-        let mut last = f64::INFINITY;
+        let (mut last, mut unmet) = (f64::INFINITY, 0.0);
         for round in 0..=ROUNDS {
             for (i, d) in d.iter().enumerate() {
                 Live::put(&mut y, &self.guess, i, *d).ok()?;
@@ -652,9 +652,11 @@ impl Live {
             let limited = self.limited(&kin, &y, plan, &with);
             let pushes: Vec<f64> = with.iter().flat_map(|(w, p)| p.iter().copied().take(w.equations())).collect();
             let apart = rows.iter().map(|r| r.phi.abs()).fold(0.0, f64::max);
-            let off = apart.max(limited.left(&pushes, taken.as_ref()));
-            // the first round does not ask yet what pushes
-            if (off < HELD && round > 0 && !more_push) || round == ROUNDS {
+            let pushed = limited.left(&pushes, taken.as_ref());
+            let off = apart.max(pushed);
+            // the first round does not ask yet what pushes; what pushes and could not be brought closer is not tried again
+            let done = apart < HELD && pushed < HELD.max(2.0 * unmet);
+            if (done && round > 0 && !more_push) || round == ROUNDS {
                 last = apart;
                 break;
             }
@@ -664,7 +666,7 @@ impl Live {
             if !taken.as_ref().is_some_and(same) || !(off < 0.1 * last) {
                 taken = Some(Taken::new(plan, rows, limited)?);
             }
-            d = taken.as_ref()?.moves(push, &d, &phi, &mut with)?;
+            (d, unmet) = taken.as_ref()?.moves(push, &d, &phi, &mut with)?;
             last = if round == 0 { f64::INFINITY } else { off };
         }
         // what may only push and does not is not there, but for a corner that is as good as on the floor
@@ -853,7 +855,7 @@ impl Taken {
             let (own, least) = (does.get(r, r), LEAST * dot_below(a, a));
             let give = gives.get_mut(r)?;
             *give = give.max(least);
-            does.set(r, r, own.max(0.0) + *give);
+            does.set(r, r, own.max(0.0));
             // what the joints leave no way to go pushes nothing
             if let Some(limit @ Limit::Between(..)) = limits.get_mut(r)
                 && !(own > least)
@@ -865,8 +867,8 @@ impl Taken {
     }
 
     /// Where the bodies go for what pushes them, which `with` is told: `push`, and the equations, off by `phi`
-    /// where the bodies are now, at `d`.
-    fn moves(&self, push: &[Six], d: &[Six], phi: &(Vec<f64>, Vec<f64>), with: &mut Pushes) -> Option<Vec<Six>> {
+    /// where the bodies are now, at `d`. And by how much these are still off there.
+    fn moves(&self, push: &[Six], d: &[Six], phi: &(Vec<f64>, Vec<f64>), with: &mut Pushes) -> Option<(Vec<Six>, f64)> {
         let mut b = vec![0.0; 6 * self.bodies.len() + self.at.len()];
         for (at, f) in self.bodies.iter().zip(push) {
             b.iter_mut().skip(*at).zip(f).for_each(|(b, f)| *b = *f);
@@ -879,7 +881,7 @@ impl Taken {
         let signed = self.factor.signed(&goes);
         let off = self.limited.iter().zip(&phi.1).zip(&self.halves).map(|((r, phi), half)| phi - along(r, d) + dot_below(half, &signed));
         let mut x: Vec<f64> = with.iter().flat_map(|(w, p)| p.iter().copied().take(w.equations())).collect();
-        within(&self.does, &off.collect::<Vec<f64>>(), &self.limits, &mut x);
+        let left = within(&self.does, &self.gives, &off.collect::<Vec<f64>>(), &self.limits, &mut x);
         for (x, (first, half)) in x.iter().zip(&self.halves) {
             goes.1.iter_mut().skip(*first).zip(half).for_each(|(g, h)| *g -= x * h);
         }
@@ -888,6 +890,7 @@ impl Taken {
             p.iter_mut().zip(x.by_ref().take(w.equations())).for_each(|(p, x)| *p = x);
         }
         let all = self.factor.up(goes.1)?;
-        self.bodies.iter().map(|at| all.get(*at..)?.first_chunk().copied()).collect()
+        let moves: Option<Vec<Six>> = self.bodies.iter().map(|at| all.get(*at..)?.first_chunk().copied()).collect();
+        Some((moves?, left))
     }
 }

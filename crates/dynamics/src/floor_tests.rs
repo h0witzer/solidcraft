@@ -408,3 +408,26 @@ fn what_is_not_joined_goes_its_own_way() {
     println!("{} joints, {:.3?}: {apart:.1e} rad apart at most", alone.len(), alone);
     assert!(together.len() == alone.len() && apart < 1e-7, "{together:?} for {alone:?}");
 }
+
+/// Nothing holds its joints: it falls in a heap, is pushed along the floor and comes to rest, its joints together, with a
+/// step twice as long too.
+#[test]
+fn limp_it_falls_in_a_heap_and_comes_to_rest() {
+    for step in [STEP, 2.0 * STEP] {
+        let (model, points) = folding();
+        let mut live = ok(Live::new(&model, step));
+        let mut floor = Floor::new(&live, 0.0, 0.7, points.into_iter().collect());
+        let mut deep = 0.0f64;
+        for k in 0..(8.0 / step) as usize {
+            let t = k as f64 * step;
+            let way = Vec3::new((TAU * t).det_sin(), 0.5 * (TAU * t).det_cos(), 0.0) * 3000.0;
+            let hand = Give { bodies: [Some(0), None], force: [[way.x, way.y, way.z, 0.0, 0.0, 0.0], [0.0; 6]], stiff: [[[[0.0; 6]; 6]; 2]; 2] };
+            go(&mut live, &mut floor, (1.0..4.0).contains(&t).then_some(hand));
+            deep = deep.min(floor.clear(&live.poses()));
+        }
+        let fast = live.speeds().iter().map(|v| v.0.len()).fold(0.0, f64::max);
+        let lies = at(&live, 0);
+        println!("limp, {:.0} steps a second: {deep:.3} mm into the floor, {fast:.4} mm/s in the end, lies at {lies:?}", 1.0 / step);
+        assert!(deep > -0.5 && fast < 1.0 && lies.z < 150.0, "{deep} {fast} {lies:?}");
+    }
+}

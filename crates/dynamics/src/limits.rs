@@ -2,8 +2,13 @@
 //! carries, friction up to a share of what presses.
 //!
 //! With `g` what the multipliers `p` do to every equation and `off` by how much each is off with none
-//! of them, each ends at `off − g p`. An equation whose multiplier is within its limit ends at 0; one
-//! whose multiplier is at the limit stays off on the side it would have to push further for.
+//! of them, each is past by `s = off − g p` in the end. It gives a little for what it pushes: `p = s / gives`, as far as
+//! its limit lets it. An equation whose multiplier is at the limit stays off on the side it would have to push further
+//! for.
+//!
+//! With what rubs held to a length that stays as it is, that is the lowest point of a valley: half of `p g p`, and
+//! what is stored in everything that gives. Newton's steps go down it, each as far as it falls. The lengths are then
+//! set to what presses now, until they stay the same.
 
 use crate::linalg::{Sym, dot};
 
@@ -21,42 +26,11 @@ pub(crate) enum Limit {
 
 /// An equation is met when it is off by no more than this (mm, or radians).
 const MET: f64 = 1e-9;
-/// Times the equations are gone through in turn at most between two tries at all of them at once.
-const TURNS: usize = 800;
+/// Steps down the valley at most, over all lengths of what rubs: three times what the hard ones take.
+const STEPS: usize = 150;
 
 fn at(x: &[f64], i: usize) -> f64 {
     x.get(i).copied().unwrap_or(0.0)
-}
-
-/// How far a pair that rubs may push.
-fn most(x: &[f64], on: usize, share: f64) -> f64 {
-    (share * at(x, on)).max(0.0)
-}
-
-/// Each equation in turn meets itself as far as its limit lets it.
-fn in_turn(g: &Sym, off: &[f64], limits: &[Limit], x: &mut [f64]) {
-    for (i, limit) in limits.iter().enumerate() {
-        let left = |x: &[f64], i: usize| at(off, i) - dot(g.row(i), x);
-        match *limit {
-            Limit::Between(least, most) => {
-                let own = g.get(i, i);
-                if own > 0.0 {
-                    let to = (at(x, i) + left(x, i) / own).max(least).min(most);
-                    x.iter_mut().skip(i).take(1).for_each(|x| *x = to);
-                }
-            }
-            Limit::Rubs(on, share) => {
-                let own = g.get(i, i).max(g.get(i + 1, i + 1));
-                if own > 0.0 {
-                    let [a, b] = [at(x, i) + left(x, i) / own, at(x, i + 1) + left(x, i + 1) / own];
-                    let (long, most) = ((a * a + b * b).sqrt(), most(x, on, share));
-                    let k = if long > most { most / long } else { 1.0 };
-                    x.iter_mut().skip(i).zip([a * k, b * k]).for_each(|(x, to)| *x = to);
-                }
-            }
-            Limit::RubsToo => {}
-        }
-    }
 }
 
 /// `a x = b` for any square `a` (rows, the right side last), the largest number of a column first.
@@ -87,171 +61,210 @@ fn solved(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
     x.iter().all(|x| x.is_finite()).then_some(x)
 }
 
-/// Where each multiplier would go on its own from `x`, what its equation is off by turned into a push, were there
-/// no limits; and what the equation's own multiplier does to it.
-fn alone(g: &Sym, off: &[f64], limits: &[Limit], x: &[f64]) -> Vec<(f64, f64)> {
-    let pair = |i: usize| g.get(i, i).max(g.get(i + 1, i + 1));
-    let mut out = Vec::with_capacity(limits.len());
-    for (i, limit) in limits.iter().enumerate() {
-        let own = match limit {
-            Limit::Between(..) => g.get(i, i),
-            Limit::Rubs(..) => pair(i),
-            Limit::RubsToo => pair(i.saturating_sub(1)),
-        };
-        out.push((at(x, i) + if own > 0.0 { (at(off, i) - dot(g.row(i), x)) / own } else { 0.0 }, own));
-    }
-    out
+/// The equations, and how far each gives for what it pushes.
+struct All<'a> {
+    g: &'a Sym,
+    gives: &'a [f64],
+    limits: &'a [Limit],
 }
 
-/// By how much the equation furthest off is so at `x`: how far its multiplier would still go.
-fn furthest(limits: &[Limit], x: &[f64], alone: &[(f64, f64)]) -> f64 {
-    let to = |i: usize| alone.get(i).copied().unwrap_or_default();
-    let left = |(i, limit): (usize, &Limit)| match *limit {
-        Limit::Between(least, most) => (to(i).0.max(least).min(most) - at(x, i)).abs() * to(i).1,
-        Limit::Rubs(on, share) => {
-            let ((a, own), (b, _)) = (to(i), to(i + 1));
-            let k = (most(x, on, share) / (a * a + b * b).sqrt().max(1e-300)).min(1.0);
-            (a * k - at(x, i)).abs().max((b * k - at(x, i + 1)).abs()) * own
+/// Multipliers, and how far each equation is past with them.
+struct Now {
+    x: Vec<f64>,
+    past: Vec<f64>,
+}
+
+impl All<'_> {
+    /// What equation `i` pushes with when it is that far past, were there no limit.
+    fn free(&self, i: usize, past: &[f64]) -> f64 {
+        let gives = at(self.gives, i);
+        if gives > 0.0 { at(past, i) / gives } else { 0.0 }
+    }
+
+    /// What each pushes with that far past; what rubs with no more than `may`.
+    fn push(&self, past: &[f64], may: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; self.limits.len()];
+        for (i, limit) in self.limits.iter().enumerate() {
+            match *limit {
+                Limit::Between(least, most) => out.iter_mut().skip(i).take(1).for_each(|p| *p = self.free(i, past).max(least).min(most)),
+                Limit::Rubs(..) => {
+                    let [a, b] = [self.free(i, past), self.free(i + 1, past)];
+                    let (long, most) = ((a * a + b * b).sqrt(), at(may, i));
+                    let k = if long > most { most / long } else { 1.0 };
+                    out.iter_mut().skip(i).zip([a * k, b * k]).for_each(|(p, to)| *p = to);
+                }
+                Limit::RubsToo => {}
+            }
         }
-        Limit::RubsToo => 0.0,
-    };
-    limits.iter().enumerate().map(left).fold(0.0, f64::max)
-}
-
-/// How each multiplier changes from `x` to meet all equations at once, were the ones now at their limits those that
-/// stay there: what slides is pulled by as much as presses it, against the way it then goes.
-fn at_once(g: &Sym, limits: &[Limit], x: &[f64], alone: &[(f64, f64)]) -> Option<Vec<f64>> {
-    let n = limits.len();
-    let to = |i: usize| alone.get(i).copied().unwrap_or_default();
-    // what is known to change by so much; the others are looked for
-    let mut known: Vec<Option<f64>> = Vec::with_capacity(n);
-    for (i, limit) in limits.iter().enumerate() {
-        let on = match *limit {
-            Limit::Between(least, most) => {
-                let z = to(i).0;
-                known.push(if z <= least {
-                    Some(least - at(x, i))
-                } else if z >= most {
-                    Some(most - at(x, i))
-                } else {
-                    None
-                });
-                continue;
-            }
-            Limit::Rubs(on, _) => on,
-            Limit::RubsToo => {
-                let first = known.last().copied().flatten().map(|_| -at(x, i));
-                known.push(first);
-                continue;
-            }
-        };
-        // nothing rubs where nothing presses
-        known.push(known.get(on).copied().flatten().filter(|d| at(x, on) + d <= 0.0).map(|_| -at(x, i)));
-    }
-    let free: Vec<usize> = (0..n).filter(|i| known.get(*i) == Some(&None)).collect();
-    let fixed: Vec<f64> = known.iter().map(|k| k.unwrap_or(0.0)).collect();
-    // the row of `g` of equation `i` times `k`, and the right side with what is known
-    let row = |i: usize, k: f64| -> Vec<f64> {
-        let own = g.row(i);
-        let mut out: Vec<f64> = free.iter().map(|c| k * at(own, *c)).collect();
-        out.push(k * ((to(i).0 - at(x, i)) * to(i).1 - dot(own, &fixed)));
         out
-    };
-    let mut rows = Vec::with_capacity(free.len());
-    for i in &free {
-        let first = match limits.get(*i)? {
-            Limit::Between(..) => {
-                rows.push(row(*i, 1.0));
-                continue;
+    }
+
+    /// How hard each that rubs may push for what presses it that far past.
+    fn may(&self, past: &[f64]) -> Vec<f64> {
+        let one = |limit: &Limit| if let Limit::Rubs(on, share) = *limit { (share * self.free(on, past)).max(0.0) } else { 0.0 };
+        self.limits.iter().map(one).collect()
+    }
+
+    /// By how much the equation furthest off is so: what it does when each pushes as it is past.
+    fn off(&self, now: &Now, push: &[f64]) -> f64 {
+        let more: Vec<f64> = push.iter().zip(&now.x).map(|(p, x)| p - x).collect();
+        (0..more.len()).map(|i| dot(self.g.row(i), &more).abs()).fold(0.0, f64::max)
+    }
+
+    /// The step that meets all equations at once, were the ones now at their limits those that stay there; what rubs
+    /// pushes with `push`, no harder than `may`, or as what presses it goes `along`.
+    fn step(&self, now: &Now, push: &[f64], may: &[f64], along: bool) -> Option<Vec<f64>> {
+        let n = self.limits.len();
+        // of each that gives more push for more way: the equations whose way it is, and how much for each, times its give
+        let mut by: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for (i, limit) in self.limits.iter().enumerate() {
+            match *limit {
+                Limit::Between(least, most) => {
+                    let free = self.free(i, &now.past);
+                    if free > least && free < most {
+                        by.get_mut(i)?.push((i, 1.0));
+                    }
+                }
+                Limit::Rubs(on, share) => {
+                    let most = at(may, i);
+                    let way = [at(&now.past, i), at(&now.past, i + 1)];
+                    let long = (way[0] * way[0] + way[1] * way[1]).sqrt();
+                    for (mine, w) in way.iter().enumerate() {
+                        let by = by.get_mut(i + mine)?;
+                        if most <= 0.0 {
+                            continue;
+                        }
+                        if long <= most * at(self.gives, i) {
+                            by.push((i + mine, 1.0));
+                            continue;
+                        }
+                        // it goes on across the way it slides, and harder with what presses it
+                        let (w, k) = (w / long, most * at(self.gives, i) / long);
+                        by.extend(way.iter().enumerate().map(|(other, v)| (i + other, k * (if other == mine { 1.0 } else { 0.0 } - w * v / long))));
+                        if along {
+                            by.push((on, share * w * at(self.gives, i) / at(self.gives, on).max(f64::MIN_POSITIVE)));
+                        }
+                    }
+                }
+                Limit::RubsToo => {}
             }
-            Limit::Rubs(..) => *i,
-            Limit::RubsToo => i - 1,
-        };
-        let Limit::Rubs(on, share) = *limits.get(first)? else { return None };
-        let ((a, own), (b, _), most) = (to(first), to(first + 1), most(x, on, share));
-        let long = (a * a + b * b).sqrt();
-        if long <= most {
-            rows.push(row(*i, 1.0));
-            continue;
         }
-        // across the way it is pulled it goes on as if free, along it no further than it may
-        let (way, k) = ([a / long, b / long], most / long);
-        let mine = i - first;
-        let w = *way.get(mine)?;
-        let mut out = vec![0.0; free.len() + 1];
-        for (other, v) in way.iter().enumerate() {
-            let across = k * (if other == mine { 1.0 } else { 0.0 } - w * v);
-            out.iter_mut().zip(row(first + other, across / own)).for_each(|(o, r)| *o += r);
-            let c = free.iter().position(|c| *c == first + other)?;
-            *out.get_mut(c)? += if other == mine { 1.0 } else { 0.0 } - across;
+        let mut goes: Vec<f64> = push.iter().zip(&now.x).map(|(p, x)| p - x).collect();
+        let free: Vec<usize> = (0..n).filter(|i| by.get(*i).is_some_and(|by| !by.is_empty())).collect();
+        // those at their limits go there, and the others with them
+        let fixed: Vec<f64> = goes.iter().zip(&by).map(|(d, by)| if by.is_empty() { *d } else { 0.0 }).collect();
+        let mut rows = Vec::with_capacity(free.len());
+        for i in &free {
+            let (gives, mut row) = (at(self.gives, *i), vec![0.0; free.len() + 1]);
+            let mut known = gives * at(&goes, *i);
+            for (j, k) in by.get(*i)? {
+                let g = self.g.row(*j);
+                row.iter_mut().zip(&free).for_each(|(r, c)| *r += k * at(g, *c));
+                known -= k * dot(g, &fixed);
+            }
+            *row.get_mut(rows.len())? += gives;
+            *row.last_mut()? = known;
+            rows.push(row);
         }
-        // the row above has the right side of a free one: what is left of it here is how far off the limit it is
-        *out.last_mut()? += most * w
-            - at(x, *i)
-            - k * ((to(*i).0 - at(x, *i)) - w * way.iter().zip([first, first + 1]).map(|(v, j)| v * (to(j).0 - at(x, j))).sum::<f64>());
-        match free.iter().position(|c| *c == on) {
-            Some(c) => *out.get_mut(c)? -= share * w,
-            None => *out.last_mut()? += share * w * at(&fixed, on),
+        for (i, d) in free.iter().zip(solved(rows)?) {
+            *goes.get_mut(*i)? = d;
         }
-        rows.push(out);
+        Some(goes)
     }
-    let found = solved(rows)?;
-    let mut out = fixed;
-    for (i, v) in free.iter().zip(found) {
-        *out.get_mut(*i)? = v;
+
+    /// `k` of `goes` on from `now`; `does` is what all of it does.
+    fn there(now: &Now, goes: &[f64], does: &[f64], k: f64) -> Now {
+        let and = |x: &[f64], d: &[f64], k: f64| x.iter().zip(d).map(|(x, d)| x + k * d).collect();
+        Now { x: and(&now.x, goes, k), past: and(&now.past, does, -k) }
     }
-    Some(out)
+
+    fn does(&self, x: &[f64]) -> Vec<f64> {
+        (0..x.len()).map(|i| dot(self.g.row(i), x)).collect()
+    }
+
+    /// Down the valley with what rubs held to `may`, until no equation is off by more than `want`, or `steps` are taken.
+    fn down(&self, now: &mut Now, may: &[f64], want: f64, steps: &mut usize) -> Option<()> {
+        while *steps > 0 {
+            let push = self.push(&now.past, may);
+            if self.off(now, &push) <= want {
+                break;
+            }
+            *steps -= 1;
+            let goes = self.step(now, &push, may, false)?;
+            let does = self.does(&goes);
+            // it falls while this is under 0
+            let rises = |k: f64| {
+                let there = Self::there(now, &goes, &does, k);
+                let push = self.push(&there.past, may);
+                does.iter().zip(there.x.iter().zip(&push)).map(|(d, (x, p))| d * (x - p)).sum::<f64>() > 0.0
+            };
+            let (mut low, mut high) = (0.0, 1.0);
+            if rises(1.0) {
+                while high - low > 0.01 * high && high > 1e-9 {
+                    let k = 0.5 * (low + high);
+                    *(if rises(k) { &mut high } else { &mut low }) = k;
+                }
+            } else {
+                low = 1.0;
+            }
+            *now = Self::there(now, &goes, &does, 0.5 * (low + high));
+        }
+        Some(())
+    }
 }
 
 /// The multipliers, each within its limit, that meet every equation as far as that lets them; looked for
-/// from `x`. `g` is symmetric with every diagonal number over 0. Returns by how much the one furthest off is so; when
-/// that is more than next to nothing, they are within their limits all the same.
-pub(crate) fn within(g: &Sym, off: &[f64], limits: &[Limit], x: &mut Vec<f64>) -> f64 {
+/// from `x`. `g` is symmetric, and each equation `gives` a little of its own for what it pushes. Returns by how much the
+/// one furthest off is so; when that is more than next to nothing, they are within their limits all the same.
+pub(crate) fn within(g: &Sym, gives: &[f64], off: &[f64], limits: &[Limit], x: &mut Vec<f64>) -> f64 {
     x.resize(limits.len(), 0.0);
-    in_turn(g, off, limits, x);
-    let mut turns = 4;
-    let mut to = alone(g, off, limits, x);
-    let mut left = furthest(limits, x, &to);
-    while left > MET && turns <= TURNS {
-        if let Some(goes) = at_once(g, limits, x, &to) {
-            x.iter_mut().zip(goes).for_each(|(x, d)| *x += d);
-            kept(limits, x);
-            let then = alone(g, off, limits, x);
-            let off_by = furthest(limits, x, &then);
-            if off_by < 0.5 * left {
-                (to, left) = (then, off_by);
-                continue;
+    let all = All { g, gives, limits };
+    let past = off.iter().zip(all.does(x)).map(|(off, does)| off - does).collect();
+    let mut now = Now { x: std::mem::take(x), past };
+    let mut may = all.may(&now.past);
+    let mut push = all.push(&now.past, &may);
+    let mut left = all.off(&now, &push);
+    let (mut best, mut share) = (left, 1.0f64);
+    let mut steps = STEPS;
+    while steps > 0 {
+        steps -= 1;
+        // quick once it is known which stay at their limits, and taken only while it is
+        while left > MET
+            && let Some(goes) = all.step(&now, &push, &may, true)
+        {
+            let there = All::there(&now, &goes, &all.does(&goes), 1.0);
+            let then = all.may(&there.past);
+            let pushes = all.push(&there.past, &then);
+            let after = all.off(&there, &pushes);
+            if !(after < 0.3 * left) {
+                break;
             }
+            (now, may, push, left) = (there, then, pushes, after);
         }
-        // It was not known yet which stay at their limits. Going on from there, even further off, in turn they
-        // find that out; the longer it takes, the more turns they get.
-        (0..turns).for_each(|_| in_turn(g, off, limits, x));
-        turns += turns / 2;
-        to = alone(g, off, limits, x);
-        left = furthest(limits, x, &to);
+        if left <= MET || all.down(&mut now, &may, (0.5 * left).max(0.3 * MET), &mut steps).is_none() {
+            break;
+        }
+        let to = all.may(&now.past);
+        push = all.push(&now.past, &to);
+        left = all.off(&now, &push);
+        // where that comes no closer the lengths go round in a circle: then only part of the way
+        share = if left > best { (0.5 * share).max(0.1) } else { 1.0 };
+        best = best.min(left);
+        if left <= MET {
+            break;
+        }
+        may.iter_mut().zip(to).for_each(|(m, to)| *m += share * (to - *m));
+        push = all.push(&now.past, &may);
     }
+    // within its limits, also where it was not met
+    *x = if left > MET { all.push(&now.past, &all.may(&now.past)) } else { push };
     left
-}
-
-/// Brings every multiplier within its limit.
-fn kept(limits: &[Limit], x: &mut [f64]) {
-    for (i, limit) in limits.iter().enumerate() {
-        match *limit {
-            Limit::Between(least, most) => x.iter_mut().skip(i).take(1).for_each(|x| *x = x.max(least).min(most)),
-            Limit::Rubs(on, share) => {
-                let long = (at(x, i) * at(x, i) + at(x, i + 1) * at(x, i + 1)).sqrt();
-                let most = most(x, on, share);
-                if long > most {
-                    x.iter_mut().skip(i).take(2).for_each(|x| *x *= most / long);
-                }
-            }
-            Limit::RubsToo => {}
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
+
     use super::*;
 
     fn numbers(seed: u64) -> impl FnMut() -> f64 {
@@ -264,17 +277,75 @@ mod tests {
         }
     }
 
-    /// `n` equations through `through` bodies' moves, with a little give of their own: fewer moves than
+    /// `n` equations through `through` bodies' moves: fewer moves than
     /// equations makes some repeat others, as four feet on a floor do.
-    fn made(n: usize, through: usize, give: f64, any: &mut impl FnMut() -> f64) -> Sym {
+    fn made(n: usize, through: usize, any: &mut impl FnMut() -> f64) -> Sym {
         let j: Vec<Vec<f64>> = (0..n).map(|_| (0..through).map(|_| any()).collect()).collect();
         let mut g = Sym::zeros(n);
         for (r, a) in j.iter().enumerate() {
             for (c, b) in j.iter().enumerate() {
-                g.set(r, c, dot(a, b) + if r == c { give } else { 0.0 });
+                g.set(r, c, dot(a, b));
             }
         }
         g
+    }
+
+    /// Boxes that lie on the floor and on nothing else, tied to each other loosely, each on many of its corners, thrown
+    /// about so that most of them slide: as a heap that is pushed along. About one in a thousand is not met, for the
+    /// lengths of what rubs go round in a circle; it is within its limits all the same.
+    #[test]
+    fn a_heap_that_slides_is_met() {
+        let (mut worst, mut slides, mut seconds, mut unmet) = (0.0f64, 0, 0.0, 0);
+        for seed in 1..=300 {
+            let mut any = numbers(seed);
+            let boxes = 2 + (seed % 4) as usize;
+            // how each corner's three go with the boxes' moves and turns, each move as heavy as it is
+            let mut rows: Vec<Vec<f64>> = Vec::new();
+            let mut limits = Vec::new();
+            for b in 0..boxes {
+                let (long, wide, heavy) = (30.0 + 25.0 * any(), 15.0 + 10.0 * any(), 1.0 + 0.9 * any());
+                for (x, y) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0), (0.3, 1.0)] {
+                    let (x, y, z) = (x * long, y * wide, -5.0 + 0.01 * any());
+                    limits.extend([Limit::Between(0.0, f64::INFINITY), Limit::Rubs(rows.len(), 0.7), Limit::RubsToo]);
+                    for way in [[0.0, 0.0, -1.0, -y, x, 0.0], [1.0, 0.0, 0.0, 0.0, z, -y], [0.0, 1.0, 0.0, -z, 0.0, x]] {
+                        let mut row = vec![0.0; 6 * boxes];
+                        for (k, (to, w)) in row.iter_mut().skip(6 * b).zip(way).enumerate() {
+                            *to = w / if k < 3 { heavy } else { heavy * 0.5 * (long + wide) };
+                        }
+                        rows.push(row);
+                    }
+                }
+            }
+            // a tie takes some of two boxes' moves from both
+            for _ in 1..boxes {
+                let tie: Vec<f64> = (0..6 * boxes).map(|_| any()).collect();
+                let long = dot(&tie, &tie);
+                for row in &mut rows {
+                    let share = 0.9 * dot(row, &tie) / long;
+                    row.iter_mut().zip(&tie).for_each(|(r, t)| *r -= share * t);
+                }
+            }
+            let goes: Vec<f64> = (0..6 * boxes).map(|k| if k % 6 == 2 { -0.02 } else { 0.01 * any() }).collect();
+            let off: Vec<f64> = rows.iter().map(|r| dot(r, &goes)).collect();
+            let mut g = Sym::zeros(rows.len());
+            for (r, a) in rows.iter().enumerate() {
+                for (c, b) in rows.iter().enumerate() {
+                    g.set(r, c, dot(a, b));
+                }
+            }
+            let mut x = Vec::new();
+            let start = std::time::Instant::now();
+            let left = within(&g, &vec![1e-4; rows.len()], &off, &limits, &mut x);
+            seconds += start.elapsed().as_secs_f64();
+            worst = worst.max(left);
+            slides += (0..rows.len()).step_by(3).filter(|i| x[*i] > 0.0 && x[i + 1].det_hypot(x[i + 2]) > 0.699 * x[*i]).count();
+            unmet += usize::from(left > MET);
+            for i in (0..rows.len()).step_by(3) {
+                assert!(x[i] >= 0.0 && x[i + 1].det_hypot(x[i + 2]) <= 0.7 * x[i] * (1.0 + 1e-6) + 1e-9, "{seed}: corner {i}");
+            }
+        }
+        println!("{unmet} not met, {worst:.1e} off at worst, {slides} corners slide, {:.1} µs each", seconds * 1e6 / 300.0);
+        assert!(slides > 1000 && unmet <= 1, "{slides} {unmet}");
     }
 
     /// Whatever the equations, also far more of them than ways to move: every one is met, or pushes as hard
@@ -291,13 +362,14 @@ mod tests {
                 limits.extend([Limit::Between(0.0, f64::INFINITY), Limit::Rubs(holds + 3 * k, 0.6), Limit::RubsToo]);
             }
             let n = limits.len();
-            let g = made(n, if seed % 2 == 0 { 2 * n + 1 } else { n / 2 + 1 }, 1e-3, &mut any);
+            let g = made(n, if seed % 2 == 0 { 2 * n + 1 } else { n / 2 + 1 }, &mut any);
+            let gives = vec![1e-3; n];
             let off: Vec<f64> = (0..n).map(|_| any()).collect();
             let mut x = Vec::new();
             let start = std::time::Instant::now();
-            let said = within(&g, &off, &limits, &mut x);
+            let said = within(&g, &gives, &off, &limits, &mut x);
             seconds += start.elapsed().as_secs_f64();
-            let left: Vec<f64> = (0..n).map(|i| off[i] - dot(g.row(i), &x)).collect();
+            let left: Vec<f64> = (0..n).map(|i| off[i] - dot(g.row(i), &x) - gives[i] * x[i]).collect();
             for (i, limit) in limits.iter().enumerate() {
                 let wrong = match *limit {
                     Limit::Between(least, most) => {
