@@ -85,6 +85,12 @@ fn a_cable_is_made_soft_on_its_route_and_its_body_stays() {
     run(&mut s, "route.edit", json!({"route": "Wire", "od": 3}));
     assert_eq!(run(&mut s, "soft.list", json!({}))["cables"][0]["diameter"].as_f64(), Some(3.0), "an edit of its route leaves it soft");
     assert!(s.execute("soft.set", &json!({"component": "A", "cables": ["Wire"]})).is_err() && s.execute("soft.set", &json!({})).is_err());
+    // cables carry nothing: where they are all that is soft the joints hold once forces are on, unless told otherwise
+    assert_eq!(run(&mut s, "motion.forces", json!({"on": false}))["hold"], json!(true));
+    run(&mut s, "soft.set", json!({"component": "A", "stiffness": 2}));
+    assert_eq!(run(&mut s, "motion.forces", json!({"on": false}))["hold"], json!(false));
+    run(&mut s, "motion.forces", json!({"on": false, "hold": true}));
+    assert_eq!(run(&mut s, "motion.forces", json!({"on": false}))["hold"], json!(true));
 }
 
 /// A cable drawn by its sections where its parts are shown is where its body is once they are there, a

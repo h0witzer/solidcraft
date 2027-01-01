@@ -5,7 +5,8 @@
 //! What stands on something grounded, or has nothing grounded, runs over a level floor under everything
 //! shown ([`solidcraft_dynamics::Floor`]); what hangs has one when asked ([`With::floor`]). Its joints swing free, or each
 //! holds where it is with what it takes to carry the whole weight ([`With::hold`]): a leg stands, gives way to the
-//! pointer, and comes back.
+//! pointer, and comes back. They hold by themselves where cables are all that is soft: those carry nothing, and the
+//! rest would only fall in a heap, where a spring or a boot is there to be pushed.
 //!
 //! What ties soft parts to it is worked out in the window, where they are: a [`Mechanism`] is the
 //! stiff side, run one step at a time with what the soft ones do to it
@@ -31,8 +32,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("motion.forces", "Force
     .output(output_schema_for::<ForcesResult>)
     .params(
         "on?: bool (default: the other of what it is; true when another parameter is given), floor?: bool (the parts land, stand and slide on a level floor under all of them, or \
-         at the origin if they are higher; until set: there is one unless the lowest part hangs from something grounded), hold?: bool (false until set: every joint holds where it was when forces came on, strong enough to carry \
-         the assembly), loose?: bool (false until set: grounded parts are let go, and there is a floor for them) → on, floor, hold, loose, moving: how many rigid groups can move, \
+         at the origin if they are higher; until set: there is one unless the lowest part hangs from something grounded), hold?: bool (every joint holds where it was when forces came on, strong enough to carry \
+         the assembly; until set: where soft cables are all that is soft), loose?: bool (false until set: grounded parts are let go, and there is a floor for them) → on, floor, hold, loose, moving: how many rigid groups can move, \
          joints: [{joint, values}] where they are now (degrees, mm), pace?: how fast it runs (1 is real time), warnings?. On, the assembly runs by itself in the \
          window: weight, soft parts that push back on what holds them, the damping and position drives of joint.dynamics, saved limits as hard stops. Without a floor, what no \
          joint or soft part ties to something grounded stays where it is. None of it is saved: off, everything is where the design has it",
@@ -58,8 +59,9 @@ pub struct With {
     /// A level floor under it, or none; unsaid, one unless its lowest part hangs from something grounded,
     /// which could go no lower.
     pub floor: Option<bool>,
-    /// Every joint holds where it was at the start.
-    pub hold: bool,
+    /// Every joint holds where it was at the start, or none does; unsaid, they do where cables are all that is
+    /// soft ([`Session::joints_hold`]).
+    pub hold: Option<bool>,
     /// What is grounded is let go, to stand on the floor.
     pub loose: bool,
 }
@@ -83,18 +85,18 @@ fn forces(s: &mut Session, p: &Value) -> Result<Value> {
     if loose && params.floor == Some(false) {
         return Err(bad(CMD, "what is let go needs the floor: `loose` and no `floor` exclude each other"));
     }
-    let with = With { floor: if loose { Some(true) } else { params.floor.or(had.floor) }, hold: params.hold.unwrap_or(had.hold), loose };
+    let with = With { floor: if loose { Some(true) } else { params.floor.or(had.floor) }, hold: params.hold.or(had.hold), loose };
     let doc = s.doc.clone();
     let shown = |(id, q): &(u64, Vec<f64>)| {
         let kind = doc.assembly.joints.iter().find(|j| j.id == *id)?.kind;
         let values = q.iter().enumerate().map(|(i, v)| if kind.is_angle(i) { v.to_degrees() } else { *v }).collect();
         Some(JointValues { joint: *id, values, at_stop: None })
     };
-    let With { floor, hold, loose } = with;
+    s.forces_with = with;
     let mut out = ForcesResult {
         on,
-        floor: floor == Some(true),
-        hold,
+        floor: with.floor == Some(true),
+        hold: s.joints_hold(),
         loose,
         moving: 0,
         joints: Vec::new(),
@@ -102,7 +104,6 @@ fn forces(s: &mut Session, p: &Value) -> Result<Value> {
         warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
-    s.forces_with = with;
     if on {
         // one that cannot run leaves what runs as it is
         let mechanism = s.mechanism(1.0 / 960.0).inspect_err(|_| s.forces_with = had)?;
@@ -190,10 +191,15 @@ fn rigid(turn: &Mat3, at: Vec3) -> Mat {
 }
 
 impl Session {
+    /// Whether each joint holds where it is while forces are on.
+    pub fn joints_hold(&self) -> bool {
+        self.forces_with.hold.unwrap_or_else(|| self.doc.any_soft() && self.doc.soft_occurrences().is_empty())
+    }
+
     /// The design as it is shown, as a mechanism that runs in steps of `step` seconds: its soft parts
     /// left out, and with them their weight; without a floor, what nothing ties to the ground stays.
     pub fn mechanism(&self, step: f64) -> Result<Mechanism> {
-        let With { floor, hold, loose } = self.forces_with;
+        let (With { floor, loose, .. }, hold) = (self.forces_with, self.joints_hold());
         let mut doc = placed_design(self);
         for o in &mut doc.occurrences {
             if let Some(at) = self.drag_moves().get(&o.id) {

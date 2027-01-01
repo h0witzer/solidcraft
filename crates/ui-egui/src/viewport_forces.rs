@@ -397,7 +397,7 @@ pub(crate) fn lead(app: &mut SolveApp, moves: &BTreeMap<u64, Mat>) -> bool {
     if app.session.forces.is_none() {
         return false;
     }
-    if !app.session.forces_with.hold {
+    if !app.session.joints_hold() {
         let _ = app.run("motion.forces", json!({"on": true, "hold": true}));
     }
     let Some(r) = &app.viewport.mechanics.running else { return true };
@@ -415,7 +415,7 @@ pub(super) fn floor(app: &SolveApp) -> Option<f64> {
 /// What the mechanism runs with, in the corner of the view while forces are on, and a button to end it.
 pub(super) fn card(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect) {
     let Some(running) = app.viewport.mechanics.running.as_ref().filter(|_| app.session.forces.is_some() && !app.home.open) else { return };
-    let (had, t) = ((running.floor.is_some(), running.with.hold, running.with.loose), super::Tokens::get());
+    let (had, t) = ((running.floor.is_some(), app.session.joints_hold(), running.with.loose), super::Tokens::get());
     let ((mut floor, mut hold, mut loose), mut off, mut again) = (had, false, false);
     let host = crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Canvas);
     // beside the browser and over the history, never on them
@@ -509,9 +509,10 @@ mod tests {
         crate::test_support::run_around_assemble(&mut h.app, id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     }
 
-    /// How high the block at the bar's end is shown over where the design has it, mm.
+    /// How high the middle of the block at the bar's end is shown over where the design has it, mm. The
+    /// block tips as the bar bends, so its placement's own height says something else.
     fn high(h: &Harness, tip: u64) -> f64 {
-        super::soft_parts::shown_at(&h.app, tip)[3][2]
+        super::apply_point(&super::soft_parts::shown_at(&h.app, tip), Vec3::new(65.0, 0.0, 4.0)).z - 4.0
     }
 
     /// Frames until `is` holds of how high the block is, a minute at most.
@@ -526,7 +527,7 @@ mod tests {
         panic!("{what}: not in a minute, now {}", high(h, tip));
     }
 
-    /// A steel block on the end of a rubber bar, on a floor with its base: forces on, it lies there.
+    /// A block on the end of a rubber bar, on a floor with its base: forces on, it lies there.
     /// Without the floor it sinks until the bar holds it, comes after the pointer and goes back; off, it is
     /// where the design has it, and nothing was saved.
     #[test]

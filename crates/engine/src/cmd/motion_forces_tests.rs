@@ -161,7 +161,8 @@ fn joints_that_hold_stand_on_the_floor() {
         run(&mut s, "joint.create", json!({"type": "revolute", "flip": true, "a": at(a), "b": at(b)}));
     }
     let hip = s.doc.occurrences.iter().find(|o| o.name.starts_with("Hip")).unwrap().id;
-    let high = |m: &crate::cmd::motion_simulate::forces::Mechanism| m.places.at(&m.poses(), hip)[3][2];
+    // the middle of the block over where the design has it: pressed, the block also tips
+    let high = |m: &crate::cmd::motion_simulate::forces::Mechanism| m.poses()[m.places.body(hip).unwrap()].0.z - 125.0;
     let (design, undo) = (s.doc.clone(), s.undo.len());
     let on = run(&mut s, "motion.forces", json!({"hold": true, "loose": true}));
     assert_eq!((&on["on"], &on["floor"], &on["hold"], &on["loose"]), (&json!(true), &json!(true), &json!(true), &json!(true)));
@@ -172,8 +173,8 @@ fn joints_that_hold_stand_on_the_floor() {
     let was = m.poses();
     after(&mut m, 0.5);
     assert!(m.gone(&was) < 0.5, "and is at rest: {} mm", m.gone(&was));
-    // pressed down by a hand and let go, it gets up again and does not jump
-    let (body, stiff) = (m.places.body(hip).unwrap(), 1e4);
+    // pressed down as hard as the pointer does and let go, it gets up again and does not jump
+    let (body, stiff) = (m.places.body(hip).unwrap(), 1e6);
     let to = m.poses()[body].0 + Vec3::new(8.0, 0.0, -25.0);
     for _ in 0..960 {
         let f = (to - m.guess()[body].0) * stiff;

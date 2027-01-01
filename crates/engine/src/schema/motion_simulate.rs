@@ -350,7 +350,8 @@ pub struct ForcesParams {
     /// higher). Kept until set again; on at first.
     #[serde(default)]
     pub floor: Option<bool>,
-    /// Every joint holds where it was when forces came on, and comes back there when it was pulled aside. Kept until set again; off at first.
+    /// Every joint holds where it was when forces came on, and comes back there when it was pulled aside. Kept until set
+    /// again; at first they do where soft cables are all that is soft, and swing free otherwise.
     #[serde(default)]
     pub hold: Option<bool>,
     /// Grounded parts are let go and stand on the floor. Kept until set again; off at first.
