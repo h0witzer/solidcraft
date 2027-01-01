@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::linalg::PsdFactor;
+use crate::linalg::{Below, NearDiagonal, PsdFactor, dot_below};
 
 /// The joint error a step ends with (mm, or radians times mm).
 const HELD: f64 = 1e-7;
@@ -32,7 +32,7 @@ type Six = [f64; 6];
 
 /// What a part that gives way does in one step to the two bodies that hold it (`None`: the
 /// ground), were they after it where [`Live::guess`] has them: the force and torque on each (mN,
-/// mN·mm, about its centre of mass, world), and by how much less for each move and turn (mm, rad)
+/// mN·mm, about its center of mass, world), and by how much less for each move and turn (mm, rad)
 /// of either from there: `stiff[a][b]` is what a move of hold `b` takes from hold `a`. Its own mass
 /// is in both.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,43 +73,86 @@ fn more(sum: &mut Six, x: &Six, k: f64) {
     sum.iter_mut().zip(x).for_each(|(s, x)| *s += k * x);
 }
 
-/// Bodies whose moves are solved as one, for the parts between them.
-struct Together {
-    bodies: Vec<usize>,
-    factor: PsdFactor,
+/// The bodies an equation holds, and how it goes with the moves and turns of each.
+fn holds(r: &Row) -> Vec<(usize, Six)> {
+    r.blocks().map(|(b, l, a)| (*b, six(*l, *a))).collect()
 }
 
 /// The bodies' mass and what gives way between them.
 struct Heavy {
-    together: Vec<Together>,
+    /// Where each body comes in it: those far out first, the one with the most ties last, so that
+    /// what is tied comes close together.
+    place: Vec<usize>,
+    factor: NearDiagonal,
 }
 
 impl Heavy {
-    /// The moves the forces `f` make.
-    fn moves(&self, f: &[Six]) -> Option<Vec<Six>> {
-        let all = self.moves_all(&f.concat(), 1)?;
-        Some(all.as_chunks().0.to_vec())
-    }
-
-    /// [`Heavy::moves`] for `columns` loads at once: six rows a body, each a number for every load.
-    fn moves_all(&self, f: &[f64], columns: usize) -> Option<Vec<f64>> {
-        let mut out = vec![0.0; f.len()];
-        for t in &self.together {
-            let rows: Vec<usize> = t.bodies.iter().flat_map(|i| 6 * i..6 * (i + 1)).collect();
-            let own: Vec<&[f64]> = rows.iter().map(|r| f.get(r * columns..(r + 1) * columns)).collect::<Option<_>>()?;
-            // the loads that are on any of them
-            let on: Vec<usize> = (0..columns).filter(|c| own.iter().any(|r| r.get(*c).is_some_and(|v| *v != 0.0))).collect();
-            if on.is_empty() {
-                continue;
+    /// The sum of `blocks`, each of the forces on one body (row) for the moves of another (column).
+    fn new(bodies: usize, blocks: &[(usize, usize, [Six; 6])]) -> Option<Heavy> {
+        let mut ties = vec![BTreeSet::new(); bodies];
+        for (a, b, _) in blocks {
+            ties.get_mut(*a)?.insert(*b);
+            ties.get_mut(*b)?.insert(*a);
+        }
+        let mut most: Vec<usize> = (0..bodies).collect();
+        most.sort_by_key(|b| std::cmp::Reverse(ties.get(*b).map_or(0, BTreeSet::len)));
+        let (mut found, mut done, mut place) = (Vec::new(), 0, vec![usize::MAX; bodies]);
+        for first in most {
+            let mut next = vec![first];
+            loop {
+                for b in next {
+                    let place = place.get_mut(b)?;
+                    if *place == usize::MAX {
+                        found.push(b);
+                        *place = bodies - found.len();
+                    }
+                }
+                let Some(b) = found.get(done) else { break };
+                next = ties.get(*b)?.iter().copied().collect();
+                done += 1;
             }
-            let loads: Vec<f64> = own.iter().flat_map(|r| on.iter().filter_map(|c| r.get(*c).copied())).collect();
-            for (r, moves) in rows.iter().zip(t.factor.solve_all(&loads, on.len())?.chunks_exact(on.len())) {
-                for (c, d) in on.iter().zip(moves) {
-                    *out.get_mut(r * columns + c)? = *d;
+        }
+        let mut rows: Vec<Below> = vec![Below::default(); 6 * bodies];
+        for (ties, p) in ties.iter().zip(&place) {
+            let first = ties.iter().filter_map(|b| place.get(*b)).fold(*p, |a, b| a.min(*b));
+            for r in 6 * p..6 * (p + 1) {
+                *rows.get_mut(r)? = (6 * first, vec![0.0; r + 1 - 6 * first]);
+            }
+        }
+        for (a, b, block) in blocks {
+            let (a, b) = (*place.get(*a)?, *place.get(*b)?);
+            for (r, row) in (6 * a..).zip(block) {
+                for (c, v) in (6 * b..).zip(row) {
+                    // both halves are the same: what is not is rounding
+                    let (first, to) = rows.get_mut(r.max(c))?;
+                    *to.get_mut(r.min(c) - *first)? += if r == c { *v } else { 0.5 * v };
                 }
             }
         }
-        Some(out)
+        Some(Heavy { place, factor: NearDiagonal::new(rows)? })
+    }
+
+    /// The moves the forces `f` make.
+    fn moves(&self, f: &[Six]) -> Option<Vec<Six>> {
+        let mut b = vec![[0.0; 6]; f.len()];
+        for (p, f) in self.place.iter().zip(f) {
+            *b.get_mut(*p)? = *f;
+        }
+        let d = self.factor.solve(b.into_flattened())?;
+        let d: &[Six] = d.as_chunks().0;
+        self.place.iter().map(|p| d.get(*p).copied()).collect()
+    }
+
+    /// Half of what a force on each of these bodies does: two such halves multiplied are the work the one's
+    /// force does along the other's moves.
+    fn half(&self, on: &[(usize, Six)]) -> Option<Below> {
+        let at = |b: &usize| self.place.get(*b).copied();
+        let first = on.iter().filter_map(|(b, _)| at(b)).min().unwrap_or(self.place.len());
+        let mut f = vec![[0.0; 6]; self.place.len() - first];
+        for (b, six) in on {
+            more(f.get_mut(at(b)? - first)?, six, 1.0);
+        }
+        self.factor.down((6 * first, f.into_flattened()))
     }
 }
 
@@ -136,10 +179,31 @@ impl Live {
         self.time
     }
 
+    /// Seconds in a step.
+    pub fn step_size(&self) -> f64 {
+        self.step
+    }
+    /// The mass of all its bodies (kg), and what they weigh (mN).
+    pub fn weight(&self) -> (f64, f64) {
+        let mass = self.system.bodies.iter().map(|b| b.mass).sum::<f64>();
+        (mass, mass * self.system.gravity.len())
+    }
+    /// It goes on from its speed alone, as after a knock: what is about to hold a body does so all at once.
+    pub fn knock(&mut self) -> Result<()> {
+        self.before = None;
+        self.aim()
+    }
+    /// Joint spring `k` of the model, in its order, is at rest at `value` from now on.
+    pub fn rest(&mut self, k: usize, value: f64) {
+        if let Some(s) = self.system.springs.get_mut(k) {
+            s.3 = value;
+        }
+    }
+
     fn places(y: &[f64], bodies: usize) -> Vec<(Vec3, Quat)> {
         (0..bodies).map(|i| (v3(y, i * STRIDE), quat(y, i * STRIDE + 3))).collect()
     }
-    /// Where each body's centre of mass is, and its axes.
+    /// Where each body's center of mass is, and its axes.
     pub fn poses(&self) -> Vec<(Vec3, Quat)> {
         Live::places(&self.y, self.system.bodies.len())
     }
@@ -155,15 +219,28 @@ impl Live {
     /// Every joint's values ([`JointKind::values`]: mm and radians, whole turns counted).
     pub fn values(&self) -> Vec<Vec<f64>> {
         let (s, y) = (&self.system, &self.y);
-        let kin = s.kinematics(y);
-        let of = |j: &JointConst| joint_values(j.kind, &System::marker_world(&kin, &j.a), &System::marker_world(&kin, &j.b)).0;
-        let mut out: Vec<Vec<f64>> = s.joints.iter().map(of).collect();
+        let (kin, mut out) = (s.kinematics(y), self.read(y));
         for (joint, dof, turned) in s.turned(&kin, y) {
             if let Some(v) = out.get_mut(joint).and_then(|q| q.get_mut(dof)) {
                 *v = turned;
             }
         }
         out
+    }
+
+    fn read(&self, y: &[f64]) -> Vec<Vec<f64>> {
+        let kin = self.system.kinematics(y);
+        let of = |j: &JointConst| joint_values(j.kind, &System::marker_world(&kin, &j.a), &System::marker_world(&kin, &j.b)).0;
+        self.system.joints.iter().map(of).collect()
+    }
+    /// The same with the bodies at `poses`, each angle within half a turn.
+    pub fn values_at(&self, poses: &[(Vec3, Quat)]) -> Vec<Vec<f64>> {
+        let mut y = self.y.clone();
+        for ((x, q), at) in poses.iter().zip(y.chunks_mut(STRIDE)) {
+            put3(at, 0, *x);
+            put_quat(at, 3, *q);
+        }
+        self.read(&y)
     }
 
     /// How much of a body's acceleration over the step becomes a move, and how much of a move a speed.
@@ -248,7 +325,7 @@ impl Live {
         // A joint's own spring and damper, as its value and rate will be after the step.
         for (i, k, c, rest) in &s.springs {
             let row = s.coord_row(&kin, &self.guess, *i);
-            let sides: Vec<(usize, Six)> = row.blocks().map(|(b, l, a)| (*b, six(*l, *a))).collect();
+            let sides = holds(&row);
             let rate: f64 = sides.iter().map(|(b, w)| self.on_course(*b).map_or(0.0, |v| w.iter().zip(&v).map(|(w, v)| w * v).sum())).sum();
             for (a, w) in &sides {
                 more(push.get_mut(*a)?, w, -k * (row.phi - rest) - c * rate);
@@ -257,31 +334,7 @@ impl Live {
                 }
             }
         }
-        // the bodies that something giving way ties to each other are solved as one
-        let mut of: Vec<usize> = (0..n).collect();
-        for (a, b, _) in &blocks {
-            let (x, y) = (*of.get(*a)?, *of.get(*b)?);
-            of.iter_mut().filter(|o| **o == x.max(y)).for_each(|o| *o = x.min(y));
-        }
-        let mut together = Vec::new();
-        for first in (0..n).filter(|i| of.get(*i) == Some(i)) {
-            let bodies: Vec<usize> = (0..n).filter(|i| of.get(*i) == Some(&first)).collect();
-            let place = |b: usize| bodies.iter().position(|i| *i == b);
-            let mut m = Sym::zeros(6 * bodies.len());
-            for (a, b, block) in &blocks {
-                let (Some(a), Some(b)) = (place(*a), place(*b)) else { continue };
-                for (r, row) in block.iter().enumerate() {
-                    for (c, v) in row.iter().enumerate() {
-                        // both halves the same: what is not is rounding
-                        let (r, c) = (6 * a + r, 6 * b + c);
-                        m.set(r, c, m.get(r, c) + 0.5 * v);
-                        m.set(c, r, m.get(c, r) + 0.5 * v);
-                    }
-                }
-            }
-            together.push(Together { factor: PsdFactor::new(m, 1e-14)?, bodies });
-        }
-        Some((Heavy { together }, push))
+        Some((Heavy::new(n, &blocks)?, push))
     }
 
     /// What pushes the bodies off their own way when that way is to stay where they are.
@@ -341,9 +394,9 @@ impl Live {
         for change in 1.. {
             let mut d = start.to_vec();
             let mut y = self.guess.clone();
-            // the equations as they were when last taken, what each one's multiplier does to every body,
-            // and the multipliers
-            let mut taken: Option<(Vec<Row>, Vec<f64>, PsdFactor)> = None;
+            // the equations as they were when last taken, what their multipliers do to each other, and the
+            // multipliers
+            let mut taken: Option<(Vec<Row>, PsdFactor)> = None;
             let mut pushed: Vec<f64> = Vec::new();
             let mut last = f64::INFINITY;
             for round in 0..=ROUNDS {
@@ -359,10 +412,11 @@ impl Live {
                 let phi: Vec<f64> = rows.iter().map(|r| r.phi).collect();
                 // the first ones do for a small move; after a large one the joints point elsewhere
                 if taken.as_ref().is_none_or(|t| t.0.len() != rows.len()) || !(off < 0.1 * last) {
-                    taken = Some(self.pushes(heavy, rows)?);
+                    let does = Live::pushes(heavy, &rows)?;
+                    taken = Some((rows, does));
                 }
                 last = off;
-                let (rows, ways, factor) = taken.as_ref()?;
+                let (rows, factor) = taken.as_ref()?;
                 // how far off they are where the bodies go on their own, as the equations are taken
                 let away = |r: &Row| -> f64 {
                     r.blocks()
@@ -375,10 +429,14 @@ impl Live {
                 };
                 let off: Vec<f64> = rows.iter().zip(&phi).map(|(r, phi)| phi + away(r)).collect();
                 pushed = factor.solve(&off)?;
-                d = free.to_vec();
-                for (d, ways) in d.iter_mut().flatten().zip(ways.chunks_exact(rows.len().max(1))) {
-                    *d -= ways.iter().zip(&pushed).map(|(w, p)| w * p).sum::<f64>();
+                let mut f = vec![[0.0; 6]; free.len()];
+                for (r, p) in rows.iter().zip(&pushed) {
+                    for (b, six) in holds(r) {
+                        more(f.get_mut(b)?, &six, -p);
+                    }
                 }
+                d = heavy.moves(&f)?;
+                d.iter_mut().zip(free).for_each(|(d, free)| more(d, free, 1.0));
             }
             if !(last < NEAR) {
                 return None;
@@ -411,36 +469,18 @@ impl Live {
         None
     }
 
-    /// What a multiplier of each equation does to every body (six rows a body, a number for each
-    /// equation), and what all of them do to each other.
-    fn pushes(&self, heavy: &Heavy, rows: Vec<Row>) -> Option<(Vec<Row>, Vec<f64>, PsdFactor)> {
-        let n = rows.len();
-        if n == 0 {
-            return Some((rows, Vec::new(), PsdFactor::new(Sym::zeros(0), RANK_TOL)?));
-        }
-        // where equation `r` takes hold of body `i`: the row of each of its six numbers
-        let holds = |r: &Row| -> Vec<(usize, f64)> { r.blocks().flat_map(|(i, l, a)| (6 * i..).zip(six(*l, *a))).collect() };
-        let mut f = vec![0.0; 6 * self.system.bodies.len() * n];
-        for (r, row) in rows.iter().enumerate() {
-            for (at, v) in holds(row) {
-                *f.get_mut(at * n + r)? += v;
+    /// What a multiplier of each equation does to all of them, through the bodies.
+    fn pushes(heavy: &Heavy, rows: &[Row]) -> Option<PsdFactor> {
+        let halves: Vec<Below> = rows.iter().map(|r| heavy.half(&holds(r))).collect::<Option<_>>()?;
+        let mut s = Sym::zeros(rows.len());
+        for (r, a) in halves.iter().enumerate() {
+            for (c, b) in halves.iter().enumerate().take(r + 1) {
+                let v = dot_below(a, b);
+                s.set(r, c, v);
+                s.set(c, r, v);
             }
         }
-        let ways = heavy.moves_all(&f, n)?;
-        let mut s = Sym::zeros(n);
-        for (r, row) in rows.iter().enumerate() {
-            // both halves are the same
-            let mut sum = vec![0.0; r + 1];
-            for (at, v) in holds(row) {
-                sum.iter_mut().zip(ways.get(at * n..(at + 1) * n)?).for_each(|(s, w)| *s += v * w);
-            }
-            for (c, sum) in sum.into_iter().enumerate() {
-                s.set(r, c, sum);
-                s.set(c, r, sum);
-            }
-        }
-        let factor = PsdFactor::new(s, RANK_TOL)?;
-        Some((rows, ways, factor))
+        PsdFactor::new(s, RANK_TOL)
     }
 
     /// Runs one step with what gives way between the bodies, asked for at [`Live::guess`]. When they go

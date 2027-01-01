@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 mod endstop;
+mod floor;
 mod integrate;
 mod linalg;
 pub mod loads;
@@ -44,6 +45,8 @@ pub use endstop::Impact;
 pub use endstop::ImpactOn;
 pub use endstop::MAX_IMPACTS;
 pub use endstop::StopLaw;
+pub use floor::Floor;
+pub use floor::corners;
 pub use integrate::simulate;
 pub use integrate::simulate_monitored;
 pub use math::Mat3;
@@ -221,6 +224,8 @@ pub struct Trajectory {
 
 #[cfg(test)]
 mod endstop_tests;
+#[cfg(test)]
+mod floor_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]

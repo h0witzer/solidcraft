@@ -26,9 +26,6 @@ impl Sym {
     pub(crate) fn get(&self, r: usize, c: usize) -> f64 {
         self.data.get(r * self.n + c).copied().unwrap_or(0.0)
     }
-    fn row(&self, r: usize) -> &[f64] {
-        self.data.get(r * self.n..(r + 1) * self.n).unwrap_or_default()
-    }
     pub(crate) fn set(&mut self, r: usize, c: usize, v: f64) {
         if let Some(x) = self.data.get_mut(r * self.n + c) {
             *x = v;
@@ -125,43 +122,112 @@ impl PsdFactor {
     /// `A x = b`, the dependent unknowns left at 0 (exact when `b` is in the range of `A`).
     /// `None` when `b` is not finite or its size disagrees.
     pub(crate) fn solve(&self, b: &[f64]) -> Option<Vec<f64>> {
-        self.solve_all(b, 1)
-    }
-
-    /// [`PsdFactor::solve`] for `columns` right-hand sides at once: `b` has a row of them for each
-    /// unknown, and so has what comes back. Each comes out as it does alone, to the last bit.
-    pub(crate) fn solve_all(&self, b: &[f64], columns: usize) -> Option<Vec<f64>> {
         let n = self.l.n;
-        if columns == 0 || b.len() != n.checked_mul(columns)? || !b.iter().all(|x| x.is_finite()) {
+        if b.len() != n || !b.iter().all(|x| x.is_finite()) {
             return None;
         }
         let (a, rank) = (&self.l, self.rank);
-        let less = |x: &mut [f64], y: &[f64], k: f64| x.iter_mut().zip(y).for_each(|(x, y)| *x -= k * y);
-        // The right-hand sides, scaled as the rows were, in the pivots' order.
-        let mut x = vec![0.0; b.len()];
-        for (x, p) in x.chunks_exact_mut(columns).zip(&self.perm).take(rank) {
-            let (b, scale) = (b.get(p * columns..(p + 1) * columns)?, self.scale.get(*p)?);
-            x.iter_mut().zip(b).for_each(|(x, b)| *x = b * scale);
-        }
-        // L y = b (first `rank` rows), then Lᵀ x = y; the dependent unknowns stay 0.
+        // The right-hand side, scaled as the rows were, in the pivots' order.
+        let scaled = |i: usize| self.scale.get(i).copied().unwrap_or(1.0);
+        let rhs: Vec<f64> = self.perm.iter().map(|&p| b.get(p).copied().unwrap_or(0.0) * scaled(p)).collect();
+        // L y = rhs (first `rank` rows), then Lᵀ x = y; the dependent unknowns stay 0.
+        let mut y = vec![0.0; n];
         for i in 0..rank {
-            let (done, rest) = x.split_at_mut(i * columns);
-            let (own, l) = (rest.get_mut(..columns)?, a.get(i, i));
-            done.chunks_exact(columns).zip(a.row(i)).for_each(|(y, l)| less(own, y, *l));
-            own.iter_mut().for_each(|v| *v /= l);
+            let s = (0..i).fold(rhs.get(i).copied().unwrap_or(0.0), |s, j| s - a.get(i, j) * y.get(j).copied().unwrap_or(0.0));
+            if let Some(v) = y.get_mut(i) {
+                *v = s / a.get(i, i);
+            }
         }
+        let mut x = vec![0.0; n];
         for i in (0..rank).rev() {
-            let (rest, done) = x.split_at_mut((i + 1) * columns);
-            let (own, l) = (rest.get_mut(i * columns..)?, a.get(i, i));
-            done.chunks_exact(columns).zip(a.row(i).get(i + 1..rank)?).for_each(|(y, l)| less(own, y, *l));
-            own.iter_mut().for_each(|v| *v /= l);
+            let s = (i + 1..rank).fold(y.get(i).copied().unwrap_or(0.0), |s, j| s - a.get(j, i) * x.get(j).copied().unwrap_or(0.0));
+            if let Some(v) = x.get_mut(i) {
+                *v = s / a.get(i, i);
+            }
         }
-        let mut out = vec![0.0; b.len()];
-        for (x, p) in x.chunks_exact(columns).zip(&self.perm) {
-            let (o, scale) = (out.get_mut(p * columns..(p + 1) * columns)?, self.scale.get(*p)?);
-            o.iter_mut().zip(x).for_each(|(o, x)| *o = x * scale);
+        let mut out = vec![0.0; n];
+        for (k, p) in self.perm.iter().enumerate() {
+            if let (Some(o), Some(v)) = (out.get_mut(*p), x.get(k)) {
+                *o = *v * scaled(*p);
+            }
         }
         out.iter().all(|v| v.is_finite()).then_some(out)
+    }
+}
+
+/// The sum of the products of two rows, eight at a time.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut sums = [0.0; 8];
+    for (a, b) in a.iter().zip(b) {
+        sums.iter_mut().zip(a).zip(b).for_each(|((s, a), b)| *s += a * b);
+    }
+    sums.iter().sum::<f64>() + a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum::<f64>()
+}
+
+/// A column of numbers that are 0 before the row it says.
+pub(crate) type Below = (usize, Vec<f64>);
+
+/// The product of two such columns.
+pub(crate) fn dot_below(a: &Below, b: &Below) -> f64 {
+    let from = a.0.max(b.0);
+    dot(a.1.get(from - a.0..).unwrap_or_default(), b.1.get(from - b.0..).unwrap_or_default())
+}
+
+/// The Cholesky factorization `A = L Lᵀ` of a positive definite matrix whose numbers lie near the
+/// diagonal: `L` is 0 wherever its row of `A` is before its first number, and no work goes there.
+pub(crate) struct NearDiagonal {
+    /// The first column of each row of `L`, and the row from there to the diagonal.
+    rows: Vec<Below>,
+}
+
+impl NearDiagonal {
+    /// Factorizes the matrix with these rows, each from its first number to the diagonal. A direction
+    /// nothing is left of holds still. `None` when a number is not finite.
+    pub(crate) fn new(mut rows: Vec<Below>) -> Option<NearDiagonal> {
+        for i in 0..rows.len() {
+            let (done, rest) = rows.split_at_mut(i);
+            let (first, row) = rest.first_mut()?;
+            if row.len() != i + 1 - *first || !row.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            for (k, (from, other)) in done.iter().enumerate().skip(*first) {
+                let both = (*from).max(*first);
+                let (left, right) = row.split_at_mut(k - *first);
+                let (diagonal, other) = other.split_last()?;
+                *right.first_mut()? -= dot(left.get(both - *first..)?, other.get(both - *from..)?);
+                *right.first_mut()? /= diagonal;
+            }
+            let (own, left) = row.split_last_mut()?;
+            let rest = *own - dot(left, left);
+            *own = if rest > 1e-14 * *own { rest.sqrt() } else { f64::INFINITY };
+        }
+        Some(NearDiagonal { rows })
+    }
+
+    /// `L y = b`.
+    pub(crate) fn down(&self, (start, mut y): Below) -> Option<Below> {
+        for (i, (first, row)) in self.rows.iter().enumerate().skip(start) {
+            let from = start.max(*first);
+            let (done, rest) = y.split_at_mut(i - start);
+            let (diagonal, row) = row.split_last()?;
+            let y = rest.first_mut()?;
+            *y = (*y - dot(row.get(from - first..)?, done.get(from - start..)?)) / diagonal;
+        }
+        Some((start, y))
+    }
+
+    /// `A x = b`.
+    pub(crate) fn solve(&self, b: Vec<f64>) -> Option<Vec<f64>> {
+        let (_, mut x) = self.down((0, b))?;
+        for (i, (first, row)) in self.rows.iter().enumerate().rev() {
+            let (rest, own) = x.split_at_mut(i);
+            let (diagonal, row) = row.split_last()?;
+            let own = own.first_mut()?;
+            *own /= diagonal;
+            rest.get_mut(*first..)?.iter_mut().zip(row).for_each(|(x, l)| *x -= l * *own);
+        }
+        x.iter().all(|v| v.is_finite()).then_some(x)
     }
 }
 
@@ -181,30 +247,31 @@ pub(crate) fn solve_psd(a: Sym, b: &[f64], rel_tol: f64) -> Option<(Vec<f64>, us
 mod tests {
     use super::*;
 
-    /// Right-hand sides solved together come out as each does alone, and solve the equations, also those that
-    /// say the same twice.
+    /// A matrix with numbers only near the diagonal, and a last row that goes all the way.
     #[test]
-    fn many_right_hand_sides_come_out_as_one_by_one() {
-        let n = 9;
-        // six independent rows, of nine numbers each: the matrix has rank six
-        let from = |r: usize, c: usize| ((r * 7 + c * 5) % 11) as f64 - 4.0 + if r == c { 9.0 } else { 0.0 };
-        let mut a = Sym::zeros(n);
-        for (r, c) in (0..n).flat_map(|r| (0..n).map(move |c| (r, c))) {
-            a.set(r, c, (0..6).map(|k| from(k, r) * from(k, c)).sum());
-        }
-        // each right-hand side is what the matrix makes of something
-        let made: Vec<Vec<f64>> = (0..4).map(|k| (0..n).map(|r| (0..n).map(|c| a.get(r, c) * from(c, k + 2)).sum()).collect()).collect();
-        let factor = PsdFactor::new(a.clone(), 1e-10).expect("a factor");
-        assert_eq!(factor.rank(), 6);
-        let rows: Vec<f64> = (0..n).flat_map(|r| made.iter().map(move |b| b[r])).collect();
-        let all = factor.solve_all(&rows, made.len()).expect("solved");
-        for (k, b) in made.iter().enumerate() {
-            let x: Vec<f64> = all.iter().skip(k).step_by(made.len()).copied().collect();
-            assert_eq!(factor.solve(b).as_ref(), Some(&x));
-            for (r, b) in b.iter().enumerate() {
-                let is: f64 = x.iter().enumerate().map(|(c, x)| a.get(r, c) * x).sum();
-                assert!((is - b).abs() < 1e-8 * b.abs().max(1.0), "row {r}: {is} for {b}");
+    fn near_the_diagonal_it_solves_the_same_equations() {
+        let n = 23;
+        let first = |r: usize| if r + 1 == n { 0 } else { r.saturating_sub(r % 5) };
+        let at = |r: usize, c: usize| {
+            let (r, c) = (r.max(c), r.min(c));
+            if c < first(r) {
+                0.0
+            } else if r == c {
+                90.0
+            } else {
+                ((r * 7 + c * 5) % 11) as f64 - 4.0
             }
-        }
+        };
+        let rows = (0..n).map(|r| (first(r), (first(r)..=r).map(|c| at(r, c)).collect())).collect();
+        let factor = NearDiagonal::new(rows).expect("a factor");
+        let made = |x: &[f64]| -> Vec<f64> { (0..n).map(|r| (0..n).map(|c| at(r, c) * x[c]).sum()).collect() };
+        let b: Vec<f64> = (0..n).map(|r| ((r * 3) % 7) as f64 - 2.0).collect();
+        let x = factor.solve(b.clone()).expect("solved");
+        assert!(made(&x).iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-12), "{x:?}");
+        // bᵀ A⁻¹ c by half the way down for each, from where each starts
+        let c = (17, (17..n).map(|r| r as f64).collect::<Vec<f64>>());
+        let whole: f64 = c.1.iter().zip(&x[17..]).map(|(c, x)| c * x).sum();
+        let halves = dot_below(&factor.down((0, b)).expect("down"), &factor.down(c).expect("down"));
+        assert!((whole - halves).abs() < 1e-12, "{whole} {halves}");
     }
 }
