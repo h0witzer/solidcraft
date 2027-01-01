@@ -31,7 +31,7 @@ use super::{
 use super::cost_tests;
 
 /// Maximum outer worker threads spawned by cold evaluation prefetch waves.
-const MAX_WORKERS: usize = 16;
+pub(super) const MAX_WORKERS: usize = 16;
 
 /// Pre-decoded payload for a single [`FeatureKind::Import`] feature: its shared [`kernel::StepImport`]
 /// and SHA-256 payload digest for face certificates.

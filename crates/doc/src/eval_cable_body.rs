@@ -41,51 +41,120 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64, corner_radius: Optio
     if let Some(RouteSection::Ribbon { width, thickness }) = route.section {
         return ribbon_tool(doc, route, width, thickness, corner_radius, warning);
     }
-    let radius = route
-        .od
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .map(|d| d / 2.0)
-        .ok_or_else(|| invalid(format!("cable route `{}` needs the cable's outside diameter for its body", route.name)))?;
-    let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
-    let frame = first_part_frame(doc, route, &placed);
-    // Where the user accepted an installation, the body follows it: a fold with two mirror
-    // shapes lays the side the user installed, wherever the design was moved from. That seed
-    // is in the world, so such a cable is never one moved from before.
-    let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
-    // A guide can move while every anchor stays put. The anchor-only key cannot stand in
-    // for placing the guide and checking that its linked source is still the one we saved.
-    let key =
-        frame.filter(|_| route.accepted.is_none() && route.support.is_none()).map(|frame| CableKey::of(route, radius, corner_radius, &placed, frame));
-    let kept = key.as_ref().and_then(|key| CABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| k.matches(key)));
-    let body = match (kept, &key) {
-        (Some((body, then, smaller)), Some(key)) => {
-            // The corners rounded smaller, named for this route: another route of the same
-            // numbers can have put the body.
-            if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
-                *warning = Some(said);
-            }
-            moved(&body, then, key.frame)?
+    let cable = Round::of(doc, route, corner_radius)?;
+    let radius = cable.radius;
+    let (body, smaller) = match cable.key.as_ref().and_then(|key| Some((kept(key)?, key.frame))) {
+        Some(((laid, then), now)) => {
+            kernel::result_versions::mark_used(laid.used);
+            (moved(&laid.body, then, now)?, laid.smaller)
         }
-        _ => {
-            let (segs, smaller): (Vec<kernel::PathSeg>, Vec<(usize, f64)>) = match &route.lengths {
-                Some(lengths) => (solved(doc, route, &placed, lengths, accepted.as_ref(), frame)?, Vec::new()),
-                None => laid(route, &placed, corner_radius)?,
-            };
-            if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
-                *warning = Some(said);
+        None => {
+            let laid = cable.lay(doc)?;
+            let made = (laid.body.clone(), laid.smaller.clone());
+            if let Some(key) = cable.key {
+                keep(doc, key, laid);
             }
-            let body = swept_cable_body(radius, &segs)?;
-            if let Some(key) = key {
-                let frame = key.frame;
-                // Dropped after the lock: the cable another thread put meanwhile, or the oldest.
-                let dropped =
-                    CABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, (body.clone(), frame, smaller), CableKey::matches);
-                drop(dropped);
-            }
-            body
+            made
         }
     };
+    // Named for this route: another route of the same numbers can have put the body.
+    if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
+        *warning = Some(said);
+    }
     Ok(crate::lineage::pipe_tool(body, Loop2::circle(Vec2::ZERO, radius).segs.len()))
+}
+
+/// Lays the round cables of `features`, several at once, for the evaluation about to run, which
+/// then finds them kept ([`CABLES`]). A cable is made from its route and where its anchors are
+/// placed, and from no other feature's result, so those a joint moved need not wait for each
+/// other. One that fails here, or whose body its check refuses, is left to its feature, which
+/// says why.
+pub(super) fn lay_ahead<'a>(doc: &Document, features: impl Iterator<Item = &'a Feature>, validation: kernel::Validation, threads: usize) {
+    let cables: Vec<Round> = features
+        .filter(|f| f.component == 0)
+        .filter_map(|f| {
+            let FeatureKind::CableBody { route, corner_radius } = &f.kind else { return None };
+            let route = doc.cable_routes.iter().find(|r| r.id == *route && !matches!(r.section, Some(RouteSection::Ribbon { .. })))?;
+            Round::of(doc, route, *corner_radius).ok().filter(|cable| cable.key.as_ref().is_some_and(|key| kept(key).is_none()))
+        })
+        .collect();
+    if cables.len() < 2 || threads < 2 {
+        return;
+    }
+    // Checked where it is made: a feature that takes a kept cable does not check it again.
+    let mode = if validation == kernel::Validation::Off { validation } else { kernel::Validation::EachStep };
+    let laid = kernel::map_on_threads(&cables, threads.min(cables.len()), |cable| {
+        if kernel::watch::cancelled() {
+            return None;
+        }
+        kernel::validating(mode, || cable.lay(doc)).0.ok()
+    });
+    for (cable, laid) in cables.into_iter().zip(laid) {
+        if let (Some(key), Some(Some(laid))) = (cable.key, laid) {
+            keep(doc, key, laid);
+        }
+    }
+}
+
+/// A round cable to lay: its route, with its anchors where their parts are placed.
+struct Round<'a> {
+    route: &'a CableRoute,
+    radius: f64,
+    corner_radius: Option<f64>,
+    placed: Vec<(Vec3, Option<Vec3>)>,
+    /// The frame it is solved in.
+    frame: Option<Rigid3>,
+    /// What it is found again by, where it can be a cable laid before and moved ([`CABLES`]).
+    key: Option<CableKey>,
+}
+
+/// A round cable's body as it was laid.
+#[derive(Clone)]
+struct Laid {
+    body: kernel::Body,
+    /// The corners rounded smaller than the feature's corner radius (each anchor and radius),
+    /// which the warning names.
+    smaller: Vec<(usize, f64)>,
+    /// The kernel's work it was made with, for the results that take it.
+    used: kernel::result_versions::Used,
+}
+
+impl<'a> Round<'a> {
+    fn of(doc: &Document, route: &'a CableRoute, corner_radius: Option<f64>) -> Result<Round<'a>> {
+        let radius = route
+            .od
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d / 2.0)
+            .ok_or_else(|| invalid(format!("cable route `{}` needs the cable's outside diameter for its body", route.name)))?;
+        let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+        let frame = first_part_frame(doc, route, &placed);
+        // Where the user accepted an installation, the body follows it ([`Round::lay`]). That seed
+        // is in the world, so such a cable is never one moved from before.
+        // A guide can move while every anchor stays put. The anchor-only key cannot stand in
+        // for placing the guide and checking that its linked source is still the one we saved.
+        let key = frame
+            .filter(|_| route.accepted.is_none() && route.support.is_none())
+            .map(|frame| CableKey::of(route, radius, corner_radius, &placed, frame));
+        Ok(Round { route, radius, corner_radius, placed, frame, key })
+    }
+
+    /// Its body, solved and swept.
+    fn lay(&self, doc: &Document) -> Result<Laid> {
+        let before = kernel::result_versions::take_used();
+        // A fold with two mirror shapes lays the side the user installed, wherever the design was
+        // moved from.
+        let accepted = self.route.accepted.as_ref().and_then(AcceptedInstallation::seed);
+        let path = match &self.route.lengths {
+            Some(lengths) => solved(doc, self.route, &self.placed, lengths, accepted.as_ref(), self.frame).map(|segs| (segs, Vec::new())),
+            None => laid(self.route, &self.placed, self.corner_radius),
+        };
+        let made = path.and_then(|(segs, smaller)| Ok((swept_cable_body(self.radius, &segs)?, smaller)));
+        let used = kernel::result_versions::take_used();
+        kernel::result_versions::mark_used(before);
+        kernel::result_versions::mark_used(used);
+        let (body, smaller) = made?;
+        Ok(Laid { body, smaller, used })
+    }
 }
 
 /// The cable's body: a round section of `radius` swept along `segs`, starting square to the path
@@ -386,13 +455,33 @@ fn first_part_frame(doc: &Document, route: &CableRoute, placed: &[(Vec3, Option<
     part_frame(&m, placed.first()?.0)
 }
 
-/// The most Cable bodies kept to be moved again.
+/// The Cable bodies kept to be moved again: this many, or [`POSES_KEPT`] of each cable of a design
+/// with more. Fewer than a design has, and every pose would lay again a cable that only rode along
+/// with its part.
 const CABLES_KEPT: usize = 128;
 
-/// Cable bodies lately swept, each with the frame it was solved in and the corners it rounded
-/// smaller than the feature's corner radius (each anchor and radius), which the warning names.
-static CABLES: std::sync::Mutex<crate::end_plate::Recent<CableKey, (kernel::Body, Rigid3, Vec<(usize, f64)>)>> =
+/// The poses a design's cables are kept in, so that an undone drag finds them.
+const POSES_KEPT: usize = 4;
+
+/// Cable bodies lately swept, each with the frame it was solved in.
+static CABLES: std::sync::Mutex<crate::end_plate::Recent<CableKey, (Laid, Rigid3)>> =
     std::sync::Mutex::new(crate::end_plate::Recent::new(CABLES_KEPT));
+
+/// The cable laid for `key` before, and the frame it was solved in.
+fn kept(key: &CableKey) -> Option<(Laid, Rigid3)> {
+    CABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| k.matches(key))
+}
+
+/// Keeps `laid`, a cable of `doc`, for `key`.
+fn keep(doc: &Document, key: CableKey, laid: Laid) {
+    let frame = key.frame;
+    let mut cables = CABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cables.make_room(doc.cable_routes.len().saturating_mul(POSES_KEPT));
+    // Dropped after the lock: the cable another thread put meanwhile, or the oldest.
+    let dropped = cables.put(key, (laid, frame), CableKey::matches);
+    drop(cables);
+    drop(dropped);
+}
 
 /// How near, in mm (and as a part of a unit direction), an anchor must sit where it sat
 /// before, in its first anchor's part, for the cable to be the one before: rounding a
@@ -600,5 +689,44 @@ mod tests {
         let (moved, fresh) = (kernel::measure_mass(&moved).unwrap(), kernel::measure_mass(&body(turn)).unwrap());
         assert!((moved.volume - fresh.volume).abs() < 1e-6 * fresh.volume, "{} vs {}", moved.volume, fresh.volume);
         assert!((moved.centroid - fresh.centroid).len() < 1e-6, "{:?} vs {:?}", moved.centroid, fresh.centroid);
+    }
+
+    /// The cables an evaluation has to lay are laid before it, side by side, each as its feature
+    /// would lay it; one too short to reach is left to its feature, which says so.
+    #[test]
+    fn the_cables_to_lay_are_laid_ahead_as_their_features_would() {
+        let mut doc = Document::default();
+        let lengths = [31.0, 37.0, 43.0, 12.0];
+        for (i, length) in lengths.into_iter().enumerate() {
+            let id = 100 + i as u64;
+            let y = 15.0 * i as f64;
+            let ends = [v(0.0, y, 0.0), v(25.0, y, 5.0)];
+            let anchors = ends.map(|p| RouteAnchor { occurrence: Vec::new(), component: 0, ..anchor(p, Some(v(1.0, 0.0, 0.2))) });
+            let (anchors, lengths) = (anchors.to_vec(), Some(vec![length]));
+            let name = format!("Wire {i}");
+            doc.cable_routes.push(CableRoute { id, name, anchors, od: Some(2.0), lengths, section: None, support: None, accepted: None, soft: None });
+            doc.add_feature(FeatureKind::CableBody { route: id, corner_radius: None }, None).unwrap();
+        }
+        let cables = |doc: &Document| -> Vec<bool> {
+            doc.cable_routes.iter().map(|r| kept(Round::of(doc, r, None).unwrap().key.as_ref().unwrap()).is_some()).collect()
+        };
+        assert_eq!(cables(&doc), [false; 4]);
+        lay_ahead(&doc, doc.features.iter(), kernel::Validation::EachFeature, 4);
+        assert_eq!(cables(&doc), [true, true, true, false]);
+        for (f, length) in doc.features.iter().zip(lengths) {
+            let FeatureKind::CableBody { route, .. } = f.kind else { panic!("a cable") };
+            let _ = kernel::result_versions::take_used();
+            let made = tool(&doc, f, route, None, &mut None);
+            if length < 25.0 {
+                let Err(why) = made else { panic!("a cable of {length} mm reaches") };
+                assert!(why.to_string().contains("too short"), "{why}");
+                continue;
+            }
+            assert_ne!(kernel::result_versions::take_used(), Default::default(), "a cable laid ahead names the kernel's work it is made of");
+            let route = doc.cable_routes.iter().find(|r| r.id == route).unwrap();
+            let fresh = Round::of(&doc, route, None).unwrap().lay(&doc).unwrap().body;
+            let (made, fresh) = (kernel::measure_mass(&made.unwrap().body).unwrap(), kernel::measure_mass(&fresh).unwrap());
+            assert!((made.volume - fresh.volume).abs() < 1e-9 * fresh.volume && (made.centroid - fresh.centroid).len() < 1e-9, "{made:?}, {fresh:?}");
+        }
     }
 }

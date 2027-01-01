@@ -870,6 +870,12 @@ impl Released {
     }
 }
 
+/// The commands a joint drag's release applies. A worker computes the whole of it, and the window
+/// takes that as it is.
+pub(crate) fn releases(command: &str) -> bool {
+    matches!(command, "joint.reach" | "joint.drive")
+}
+
 /// Apply the release of a drag whose last frame is still shown (`Session::drag_preview`), which
 /// began on `began`: at once when it computes within the app's wait, else off the window thread.
 pub(crate) fn release(app: &mut SolveApp, command: &'static str, params: Value, began: (Arc<Document>, Arc<ModelState>, BTreeMap<u64, Mat>)) {

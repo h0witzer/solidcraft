@@ -20,7 +20,9 @@
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
 //! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
 //! Auto Constrain, whose time goes into solving the sketch and not into features (#40053). A paste of
-//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
+//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]). A
+//! joint drag's release does too: its joints were solved and its cables laid a second time here, and
+//! the window stood still for that after every drag.
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -391,7 +393,7 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
 fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND || crate::paste_job::runs(id) || auto_constrains(id)
+    id == crate::break_links::COMMAND || crate::paste_job::runs(id) || auto_constrains(id) || crate::joint_drag::releases(id)
 }
 
 /// The Auto Constrain commands: their time goes into solving the sketch, which running them again
@@ -575,6 +577,7 @@ impl SolveApp {
     /// Take a command computed whole ([`computes_whole`]), with everything that follows a
     /// command run here. Nothing is evaluated.
     fn land_whole(&mut self, id: &str, params: &Value, whole: Whole) -> Result<Value, String> {
+        crate::joint_drag::hide_released(self);
         let revision = self.session.revision;
         let selected_before = self.session.selection.clone();
         let all_bodies = self.session.selection_all_bodies;
@@ -768,7 +771,17 @@ impl SolveApp {
         let (id, params) = std::mem::take(&mut job.command);
         let params = crate::joint_drag::params_now(self, serial, params);
         let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
-        let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
+        let whole = job.whole.take().and_then(|whole| whole.try_recv().ok()).and_then(|whole| match whole {
+            Ok(mut prepared) => {
+                prepared.keep_live_selection(&self.session);
+                prepared.is_current(&self.session).then_some(Ok(prepared))
+            }
+            failed => (job.revision == self.session.revision).then_some(failed),
+        });
+        let r = match whole {
+            Some(whole) => self.land_whole(&id, &params, whole),
+            None => self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take()),
+        };
         self.heavy_finished(serial, &r);
         let outcome = match r {
             Ok(_) => crate::operations::Outcome::Done,

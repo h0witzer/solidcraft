@@ -364,6 +364,11 @@ impl<K, V: Clone> Recent<K, V> {
         Recent { items: std::collections::VecDeque::new(), cap }
     }
 
+    /// Keeps at least `cap` values from now on.
+    pub(crate) fn make_room(&mut self, cap: usize) {
+        self.cap = self.cap.max(cap);
+    }
+
     /// The value of the first key `is` takes, now the latest used.
     pub(crate) fn get(&mut self, is: impl Fn(&K) -> bool) -> Option<V> {
         let i = self.items.iter().position(|(k, _)| is(k))?;

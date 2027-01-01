@@ -14697,6 +14697,18 @@ impl Model {
             driven_meta.iter().map(|d| d.feature_index).fold(prefetch_limit, usize::min),
             watched.cancelled(),
         );
+        // The cables whose anchors a joint or an edit moved (not on a timeline that moves parts on the
+        // way: a cable's anchors are elsewhere there than in the design).
+        if !self.no_cache && !watched.cancelled() && !doc.has_capture_position_timeline() {
+            let moved = doc.features.iter().enumerate().take(marker).filter(|(i, f)| {
+                let stands = || {
+                    self.results.get(*i).is_some_and(|r| r.id == f.id && r.stands())
+                        && self.poses.get(&f.id) == Some(&placement_digest(doc, f, None, &components))
+                };
+                !f.suppressed && matches!(f.kind, FeatureKind::CableBody { .. }) && !stands()
+            });
+            cable_body::lay_ahead(doc, moved.map(|(_, f)| f), validation, parallel::available_cores().min(parallel::MAX_WORKERS));
+        }
         let mut poses = std::collections::HashMap::new();
         let mut component_keys = std::collections::HashMap::with_capacity(doc.features.len());
         // Pose-only features evaluated again for a pose change alone: their new bodies, which
