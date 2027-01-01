@@ -28,6 +28,7 @@
 
 mod endstop;
 mod floor;
+mod foot;
 mod integrate;
 mod limits;
 mod linalg;

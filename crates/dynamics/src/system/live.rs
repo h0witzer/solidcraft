@@ -70,12 +70,18 @@ struct Hold {
     on: Held,
     /// Where it was held in the last step.
     was: Held,
-    /// What it holds against without giving way (mN·mm, or mN where it slides).
-    most: f64,
+    /// What it holds against without giving way (mN·mm, or mN where it slides), for each of its axes: what pushes its
+    /// value back, and what pushes it forward.
+    most: [[f64; 2]; 3],
     /// Pushed this far aside (rad, or mm) it pushes back by as much again.
     bends: f64,
     /// Pushed aside it comes back a third of the way in this many seconds.
     eases: f64,
+}
+impl Hold {
+    fn strongest(&self) -> f64 {
+        self.most.iter().flatten().copied().fold(0.0, f64::max)
+    }
 }
 /// The joint value that is held, and where; or the ball joint, and how its second side is turned from its
 /// first.
@@ -130,6 +136,8 @@ struct Taken {
     rows: Vec<Row>,
     limited: Vec<Row>,
     limits: Vec<Limit>,
+    /// How far each of those with limits is let give for what it pushes.
+    gives: Vec<f64>,
     /// Half of what each of those with limits does, and what they then do to each other, the joints held.
     halves: Vec<Below>,
     does: Sym,
@@ -240,11 +248,19 @@ impl Live {
             };
             Held::Value(i, self.value(i))
         };
-        self.holds.push(Hold { on, was: on, most, bends, eases });
+        self.holds.push(Hold { on, was: on, most: [[most; 2]; 3], bends, eases });
         let k = self.holds.len() - 1;
         let axes = if matches!(on, Held::Ball(..)) { 3 } else { 1 };
         self.pushes.extend((0..axes).map(|axis| (Which::Hold(k, axis), [0.0; 3])));
         Ok(k)
+    }
+    /// Hold `k` holds against no more than this from now on, as [`Model::foot`] has it: for its joint's value, or for each
+    /// axis of a ball joint, what pushes it back and what pushes it forward.
+    pub fn hold_less(&mut self, k: usize, most: &[[f64; 2]]) {
+        let Some(h) = self.holds.get_mut(k) else { return };
+        for (had, most) in h.most.iter_mut().flatten().zip(most.iter().flatten()).filter(|(_, most)| **most > 0.0) {
+            *had = had.min(*most);
+        }
     }
     /// Hold `k` holds at `to` from now on: its joint's value, or a ball joint's three. The joint goes there in one
     /// step if it is strong enough; on a longer way it is to be told every step.
@@ -382,6 +398,8 @@ impl Live {
                 blocks.extend(g.bodies.iter().zip(stiff).filter_map(|(b, k)| Some((a, b.filter(|b| *b < n)?, *k))));
             }
         }
+        let rate =
+            |row: &Row| -> f64 { holds(row).map(|(b, w)| self.on_course(b).map_or(0.0, |v| w.iter().zip(&v).map(|(w, v)| w * v).sum())).sum() };
         // A joint's own spring and damper, as its value and rate will be after the step: the row of its value
         // from where the spring is at rest, and how strong both are.
         let own = s.springs.iter().map(|(i, k, c, rest)| {
@@ -398,13 +416,15 @@ impl Live {
                     Held::Value(..) => return None,
                     Held::Ball(joint, _) => s.ball_row(&kin, joint, axis, 0.0)?,
                 };
-                Some((Row { phi, ..row }, (was - phi) / self.step))
+                let goes = (was - phi) / self.step;
+                let [back, forward] = *h.most.get(axis)?;
+                let k = if phi + h.eases * (rate(&row) - goes) > 0.0 { forward } else { back } / h.bends;
+                Some((Row { phi, ..row }, goes, k, k * h.eases))
             });
-            let k = h.most / h.bends;
-            rows.map(move |(r, goes)| (r, goes, k, k * h.eases)).collect::<Vec<_>>()
+            rows.collect::<Vec<_>>()
         });
         for (row, goes, k, c) in own.chain(held) {
-            let rate: f64 = holds(&row).map(|(b, w)| self.on_course(b).map_or(0.0, |v| w.iter().zip(&v).map(|(w, v)| w * v).sum())).sum();
+            let rate = rate(&row);
             for (a, w) in holds(&row) {
                 more(push.get_mut(a)?, &w, -k * row.phi - c * (rate - goes));
                 for (b, u) in holds(&row) {
@@ -485,7 +505,7 @@ impl Live {
             let left = h.eases / (h.eases + self.step);
             let mut aside = self.aside(now, &self.y, h.was);
             for (axis, aside) in aside.iter_mut().enumerate() {
-                *aside = (*aside - self.pushed(Which::Hold(k, axis)) * self.gives(h) / h.most) * left;
+                *aside = (*aside - self.pushed(Which::Hold(k, axis)) * self.gives(h) / h.strongest()) * left;
             }
             let [x, y, z] = aside;
             match h.on {
@@ -583,14 +603,14 @@ impl Live {
             }
             Which::Hold(k, axis) => {
                 let hold = self.holds.get(k)?;
-                let most = hold.most;
+                let [back, forward] = *hold.most.get(axis)?;
                 let to = *plan.aims.get(k)?;
                 let row = match to {
                     Held::Value(i, _) => s.coord_row(kin, y, i),
                     Held::Ball(joint, _) => s.ball_row(kin, joint, axis, 0.0)?,
                 };
                 let phi = *self.aside(kin, y, to).get(axis)?;
-                out.add(Row { phi, ..row }, Limit::Between(-most, most), self.gives(hold) / most);
+                out.add(Row { phi, ..row }, Limit::Between(-back, forward), self.gives(hold) / hold.strongest());
             }
             Which::Corner(b, c) => {
                 let floor = plan.floor?;
@@ -632,7 +652,7 @@ impl Live {
             let limited = self.limited(&kin, &y, plan, &with);
             let pushes: Vec<f64> = with.iter().flat_map(|(w, p)| p.iter().copied().take(w.equations())).collect();
             let apart = rows.iter().map(|r| r.phi.abs()).fold(0.0, f64::max);
-            let off = apart.max(limited.left(&pushes, taken.as_ref().map(|t| t.limits.as_slice())));
+            let off = apart.max(limited.left(&pushes, taken.as_ref()));
             // the first round does not ask yet what pushes
             if (off < HELD && round > 0 && !more_push) || round == ROUNDS {
                 last = apart;
@@ -736,11 +756,13 @@ impl Limited {
         self.gives.push(gives);
     }
 
-    /// By how much the equation furthest off is so with the multipliers `x`, each within its limit.
-    fn left(&self, x: &[f64], limits: Option<&[Limit]>) -> f64 {
-        let limits = limits.filter(|l| l.len() == self.limits.len()).unwrap_or(&self.limits);
+    /// By how much the equation furthest off is so with the multipliers `x`, each within its limit: the limits and
+    /// gives these were found with.
+    fn left(&self, x: &[f64], taken: Option<&Taken>) -> f64 {
+        let taken = taken.filter(|t| t.limits.len() == self.limits.len());
+        let (limits, gives) = taken.map_or((&self.limits, &self.gives), |t| (&t.limits, &t.gives));
         let own = |i: usize| x.get(i).copied().unwrap_or(0.0);
-        let off = |i: usize| self.rows.get(i).map_or(0.0, |r| r.phi) - self.gives.get(i).copied().unwrap_or(0.0) * own(i);
+        let off = |i: usize| self.rows.get(i).map_or(0.0, |r| r.phi) - gives.get(i).copied().unwrap_or(0.0) * own(i);
         let left = |(i, limit): (usize, &Limit)| match *limit {
             Limit::Between(least, most) if least == most => 0.0,
             Limit::Between(_, most) if own(i) >= most => -off(i),
@@ -820,7 +842,7 @@ impl Taken {
         };
         let halves: Vec<Below> = limited.rows.iter().map(half).collect::<Option<_>>()?;
         let signed: Vec<Below> = halves.iter().map(|h| factor.signed(h)).collect();
-        let mut limits = limited.limits;
+        let (mut limits, mut gives) = (limited.limits, limited.gives);
         let mut does = Sym::zeros(halves.len());
         for (r, a) in halves.iter().enumerate() {
             for (c, b) in signed.iter().enumerate().take(r + 1) {
@@ -829,7 +851,9 @@ impl Taken {
                 does.set(c, r, v);
             }
             let (own, least) = (does.get(r, r), LEAST * dot_below(a, a));
-            does.set(r, r, own.max(0.0) + limited.gives.get(r)?.max(least));
+            let give = gives.get_mut(r)?;
+            *give = give.max(least);
+            does.set(r, r, own.max(0.0) + *give);
             // what the joints leave no way to go pushes nothing
             if let Some(limit @ Limit::Between(..)) = limits.get_mut(r)
                 && !(own > least)
@@ -837,7 +861,7 @@ impl Taken {
                 *limit = Limit::Between(0.0, 0.0);
             }
         }
-        Some(Taken { bodies, at, factor, rows, limited: limited.rows, limits, halves, does })
+        Some(Taken { bodies, at, factor, rows, limited: limited.rows, limits, gives, halves, does })
     }
 
     /// Where the bodies go for what pushes them, which `with` is told: `push`, and the equations, off by `phi`

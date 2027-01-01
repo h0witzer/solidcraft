@@ -161,8 +161,10 @@ impl PsdFactor {
     }
 }
 
-/// The sum of the products of two rows, eight at a time.
+/// The sum of the products of two rows, eight at a time; what the longer one has more is left out.
 pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let (a, b) = (a.get(..n).unwrap_or_default(), b.get(..n).unwrap_or_default());
     let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
     let mut sums = [0.0; 8];
     for (a, b) in a.iter().zip(b) {
@@ -314,6 +316,16 @@ pub(crate) fn solve_psd(a: Sym, b: &[f64], rel_tol: f64) -> Option<(Vec<f64>, us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of two rows of any lengths each number is multiplied with the one at its own place in the other.
+    #[test]
+    fn a_longer_row_has_its_numbers_at_the_same_places() {
+        let row = |n: usize| (1..=n).map(|i| i as f64).collect::<Vec<_>>();
+        for (a, b) in (0..30).flat_map(|a| (0..30).map(move |b| (a, b))) {
+            let squares: usize = (1..=a.min(b)).map(|i| i * i).sum();
+            assert_eq!(dot(&row(a), &row(b)), squares as f64, "{a} and {b} long");
+        }
+    }
 
     /// A matrix with numbers only near the diagonal, equations among them, the last of which goes all the way; and
     /// one that says the same as another.
