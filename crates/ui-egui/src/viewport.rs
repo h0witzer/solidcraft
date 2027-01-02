@@ -83,6 +83,8 @@ pub(crate) mod forces;
 pub(crate) mod joint_motions;
 #[path = "viewport_laid_cables.rs"]
 mod laid_cables;
+#[path = "viewport_soft_led.rs"]
+mod soft_led;
 #[path = "viewport_soft_parts.rs"]
 pub(crate) mod soft_parts;
 
@@ -16256,11 +16258,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // Dragging a part moves its free chain (outside sketches), or reaches within its joints
     // when the chain is anchored. Shift, Ctrl/Cmd or Alt held as the drag starts
-    // draws a selection box instead, as a drag from empty space does.
+    // draws a selection box instead, as a drag from empty space does. A motion study that leads the
+    // joints keeps its window open: there a part is pulled, and nothing else is dragged.
+    let led = crate::dialogs_motion::led(app);
     if app.viewport.pen_sketch_stroke.is_none()
         && app.tool.is_none()
         && !ink_drag
-        && app.dialog.is_none()
+        && (app.dialog.is_none() || led)
         && primary_nav.is_none()
         && mode.is_none()
         && crate::sketch_view::active_sketch(app).is_none()
@@ -16271,6 +16275,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // step (#6642), not a selection box: the key that drags geometry without snapping.
         // Assemble keeps Alt to turn a part.
         if resp.drag_started_by(egui::PointerButton::Primary)
+            && !led
             && (mods.command || mods.ctrl)
             && !(mods.shift || mods.alt)
             && !crate::dim_view::dragging()
@@ -16286,6 +16291,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // that starts on a part draws no selection box. With Drag set to Nothing no part turns:
         // the drag is a selection box, as from empty space.
         if resp.drag_started_by(egui::PointerButton::Primary)
+            && !led
             && app.session.assembling()
             && crate::drag_scope::moves_parts(app)
             && let Some(about_face) = crate::occurrence_rotate::keys(mods)
@@ -16311,11 +16317,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
             && !crate::joint_drag::refuse(app, &proj, a)
-            && !crate::joint_handles::start_drag(app, &proj, a)
-            && !crate::feature_dims::drag_start(app, &proj, a)
-            && !crate::plane_resize::drag_start(app, &proj, a)
+            && (led
+                || !crate::joint_handles::start_drag(app, &proj, a)
+                    && !crate::feature_dims::drag_start(app, &proj, a)
+                    && !crate::plane_resize::drag_start(app, &proj, a))
             // A soft part is pulled itself, not what its joints hold it to.
             && !soft_parts::start(app, &proj, a)
+            && !led
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
             && !crate::occurrence_drag::refuse(app, &proj, a)

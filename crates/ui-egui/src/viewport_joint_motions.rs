@@ -357,8 +357,8 @@ fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
         && app.ui.visual_style != 2
         && !l.world.bodies.iter().zip(&l.carried).any(|(b, carrier)| carrier.is_some() && super::body_style(app, b.definition_name()) == 2)
         // A dialog draws what it previews or picks where the world shown has it.
-        // The Motion Study dialog shows its steps only as these moves (`dialogs_motion::began_on`).
-        && (app.dialog.is_none() || crate::dialogs_motion::began_on(app).is_some())
+        // The Motion Study dialog shows its steps only as these moves (`dialogs_motion::began_on`), or has forces lead them.
+        && (app.dialog.is_none() || crate::dialogs_motion::began_on(app).is_some() || crate::dialogs_motion::led(app))
         && !crate::print_face_ui::shown(app)
         && app.session.section.is_empty()
         && super::section_planes(app).is_empty()

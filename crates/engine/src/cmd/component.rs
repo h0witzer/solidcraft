@@ -2335,8 +2335,12 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
 
-    // Where a drag left the parts of a design with soft ones, if it is shown, is what is captured.
-    s.save_kept_pose();
+    // Where a drag left the parts of a design with soft ones is saved as the drag itself would have been in
+    // another: a step in the history would leave the cables made before it where the parts were.
+    if let Some((captured, joints)) = s.save_kept_pose() {
+        s.revision += 1;
+        return reply(CapturePositionResult { captured, joints, feature: None, reverted: Vec::new(), warning: None, param_warnings: Vec::new() });
+    }
     // Interactive Capture Pos. `{}`:
     // The exploded view is shown, never captured: it stays shown, the design keeps its placements.
     let uncaptured = s.uncaptured_moves().into_owned();
@@ -2733,7 +2737,7 @@ fn names_by_move(moves: &[CapturedOccurrenceMove], names: &[String]) -> Vec<Vec<
 fn revert(s: &mut Session, p: &Value) -> Result<Value> {
     // Where a drag left the parts is only shown: it goes, and the design is as it was.
     if let Some(pose) = s.kept_pose().cloned().filter(|_| p.get("occurrences").is_none()) {
-        let moved = s.drag_moves().len();
+        let moved = crate::kept_pose::moved_between(&s.doc, &pose).len();
         let now = solidcraft_doc::joints::joint_values(&s.doc.assembly);
         let joints = solidcraft_doc::joints::joint_values(&pose.assembly).iter().filter(|(id, q)| now.get(id) != Some(q)).count();
         s.end_play_preview();

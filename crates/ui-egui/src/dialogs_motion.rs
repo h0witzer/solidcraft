@@ -561,6 +561,12 @@ pub(crate) fn playing(app: &SolveApp) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Motion(Mo::MotionStudy { playing: true, .. })))
 }
 
+/// The steps of the open Motion Study dialog lead the joints while forces are on ([`show_pose`]): it shows nothing itself.
+pub(crate) fn led(app: &SolveApp) -> bool {
+    app.session.forces.is_some()
+        && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Motion(Mo::MotionStudy { preview, .. })) if preview.shown.is_none())
+}
+
 /// The document matching [`preview_world`] for appearance and scene-key lookups.
 pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
     shown_study_frame(app).map(|frame| frame.doc.clone())

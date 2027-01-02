@@ -8493,7 +8493,8 @@ impl Session {
             row_checks: self.row_checks.clone(),
             kept_sketches: self.kept_sketches.clone(),
             drag_preview: None,
-            play_preview: None,
+            // but for where a drag left the parts of a design with soft ones: what Capture Position saves
+            play_preview: self.kept_pose().and(self.play_preview.as_ref()).cloned(),
             forces: None,
             forces_with: Default::default(),
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
@@ -9157,7 +9158,11 @@ impl Session {
             }
         }
         let replies = prepared.steps.into_iter().map(|step| (step.id, step.reply)).collect();
+        let put_back = prepared.source.kept_pose().is_some() && prepared.computed.kept_pose().is_none();
         self.accept_computed(prepared.computed)?;
+        if put_back {
+            self.end_play_preview();
+        }
         for change in observations {
             if self.doc.links.get(&change.component).is_some_and(|link| link.path == change.path) {
                 plugin::record_link_change(self, change.component, change.path, change.digest, change.read);

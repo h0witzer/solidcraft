@@ -1,5 +1,5 @@
-//! Forces on (`motion.forces`): the mechanism runs by itself on a thread of its own, sixteen steps
-//! in a sixtieth of a second, and each soft part on its own as before. In every step the soft parts
+//! Forces on (`motion.forces`): the mechanism runs by itself on a thread of its own, eight or sixteen
+//! steps in a sixtieth of a second, and the soft parts with it ([`super::soft_led`]). In every step those
 //! first say what they will do to what holds them, their own weight and swing with it; the
 //! mechanism is solved with that as one; then they go where it went. The window shows the last
 //! step as it shows a study's preview, over the design, and saves none of it: forces off,
@@ -7,70 +7,30 @@
 //! the corner says what it runs with ([`With`]): changed, it starts again from where it did.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cad_values::Vec3;
 use serde_json::json;
-use softcore::part::{Lean, Place, STEP, Soft};
-use solidcraft_engine::cmd::motion_simulate::forces::{Forces, Mechanism, Places, With};
-use solidcraft_engine::doc::{Document, Mat, SoftHold, apply_point, mat_inverse, soft_places};
+use softcore::part::STEP;
+use solidcraft_engine::cmd::motion_simulate::forces::{Forces, Mechanism, With};
+use solidcraft_engine::doc::{Document, Mat, apply_point, mat_inverse};
 use solidcraft_engine::dynamics::{Give, Quat};
 use solidcraft_engine::{DragPreview, PlayPreview};
 use solidcraft_viewport::vec::Vec3Ops;
 
+use super::soft_led::{Crew, Lead};
 use super::{Pos2, Proj, SolveApp, soft_parts};
 
-/// Steps in a picture, a sixtieth of a second.
-const STEPS: usize = 16;
+/// A picture, s.
+const PICTURE: f64 = 1.0 / 60.0;
 /// The pointer's pull: N/m (mN/mm), and how far ahead of the part it is felt at most, mm. A hand is only
 /// so strong, and with its drag no part comes after it faster than 3 m/s.
 const HAND: f64 = 1e6;
 const AHEAD: f64 = 30.0;
 /// Everything is at rest once nothing got further than this (mm) in this many pictures.
 const REST: (f64, u32) = (0.1, 180);
-
-/// Each body's center of mass and axes.
-type Poses = Arc<Vec<(Vec3, Quat)>>;
-
-/// What a soft part's thread is told to do next.
-pub(super) enum Order {
-    /// Say what it will do in the next step to the bodies that hold it, were they all here after it.
-    Lean(Poses),
-    /// Go along with the bodies to here; and show itself.
-    Follow(Poses, bool),
-}
-
-/// A soft part's side of the talk: its orders, and what it says it will do, with whether it is calm. Where
-/// its holds and the other parts it touches go with the bodies it works out on its own thread.
-pub(super) struct Lead {
-    places: Arc<Places>,
-    holds: Vec<SoftHold>,
-    others: Vec<u64>,
-    pub orders: Receiver<Order>,
-    pub answers: Sender<(Give, bool)>,
-}
-
-impl Lead {
-    pub(super) fn give(&self, soft: &mut Soft, poses: &[(Vec3, Quat)]) -> Give {
-        let at = soft_places(&self.holds, &|id| self.places.at(poses, id));
-        let (bodies, ways) = moved_with(&self.places, poses, &self.holds, &at);
-        give(bodies, &ways, &soft.lean(&at.iter().map(soft_parts::place).collect::<Vec<Place>>(), STEP))
-    }
-
-    pub(super) fn follow(&self, soft: &mut Soft, poses: &[(Vec3, Quat)]) {
-        let at = soft_places(&self.holds, &|id| self.places.at(poses, id));
-        let others = self.others.iter().map(|id| soft_parts::place(&self.places.at(poses, *id)));
-        soft.follow(&at.iter().map(soft_parts::place).chain(others).collect::<Vec<Place>>(), STEP);
-    }
-}
-
-/// The mechanism's side.
-struct Led {
-    orders: Sender<Order>,
-    answers: Receiver<(Give, bool)>,
-}
 
 /// The part the pointer has hold of: its placement, the point on it in the placement's coordinates, and
 /// where that is to go.
@@ -195,19 +155,22 @@ fn show(app: &mut SolveApp, moves: BTreeMap<u64, Mat>, stand: Forces) {
 }
 
 fn start(app: &mut SolveApp, ctx: &egui::Context) -> Result<Running, String> {
-    let mechanism = app.session.mechanism(STEP).map_err(|e| e.to_string())?;
+    // wires go the same way in steps twice as long: 0.03 mm off at most as they swing
+    let step = if app.session.only_cables_soft() { 2.0 * STEP } else { STEP };
+    let mechanism = app.session.mechanism(step).map_err(|e| e.to_string())?;
     let floor = mechanism.floor();
-    let mut parts = Vec::new();
-    soft_parts::led_by(app, |holds, others| {
-        let ((orders, mine), (answers, said)) = (channel(), channel());
-        parts.push(Led { orders, answers: said });
-        Lead { places: mechanism.places.clone(), holds: holds.to_vec(), others: others.to_vec(), orders: mine, answers }
+    let (lend, lent) = channel();
+    let mut turn = 0;
+    soft_parts::lend_to(app, |holds, others| {
+        turn += 1;
+        Lead { turn, places: mechanism.places.clone(), holds: holds.to_vec(), others: others.to_vec(), lend: lend.clone() }
     });
+    drop(lend);
     let told = Arc::new((Mutex::new(Told::default()), Condvar::new()));
     let (mine, ctx) = (told.clone(), ctx.clone());
     let movable = app.session.doc.occurrences.iter().map(|o| o.id).filter(|id| mechanism.places.body(*id).is_some()).collect();
     let thread = std::thread::Builder::new().name("forces".into()).spawn(move || {
-        if let Err(why) = run(mechanism, &parts, &mine, &ctx) {
+        if let Err(why) = run(mechanism, &Crew::of(&lent), &mine, &ctx) {
             mine.0.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(why);
             ctx.request_repaint();
         }
@@ -216,9 +179,10 @@ fn start(app: &mut SolveApp, ctx: &egui::Context) -> Result<Running, String> {
     Ok(Running { design: app.session.doc.clone(), with: app.session.forces_with, floor, told, shown: 0, movable })
 }
 
-fn run(mut m: Mechanism, parts: &[Led], told: &(Mutex<Told>, Condvar), ctx: &egui::Context) -> Result<(), String> {
+fn run(mut m: Mechanism, parts: &Crew, told: &(Mutex<Told>, Condvar), ctx: &egui::Context) -> Result<(), String> {
     let lock = || told.0.lock().unwrap_or_else(|e| e.into_inner());
-    let frame = Duration::from_micros(16_667);
+    let (frame, step) = (Duration::from_secs_f64(PICTURE), m.step_size());
+    let steps = (PICTURE / step).round() as usize;
     let (mut picture, mut calm, mut pace) = (0, 0, 1.0);
     // where everything was when it was last seen to move
     let mut was = m.poses();
@@ -243,8 +207,18 @@ fn run(mut m: Mechanism, parts: &[Led], told: &(Mutex<Told>, Condvar), ctx: &egu
         };
         let began = Instant::now();
         let mut still = true;
-        for k in 1..=STEPS {
-            still &= step(&mut m, parts, pull, k == STEPS)?;
+        let mut guess = m.guess();
+        parts.go(step, None, Some(guess.clone()));
+        for k in 1..=steps {
+            let (mut gives, calm) = parts.says().ok_or("a soft part stopped")?;
+            still &= calm;
+            gives.extend(pull.and_then(|(part, point, to)| pulled(&m, &guess, part, point, to)));
+            m.step(&gives)?;
+            let more = k < steps;
+            if more {
+                guess = m.guess();
+            }
+            parts.go(step, Some((m.poses(), !more)), more.then(|| guess.clone()));
         }
         if still && m.gone(&was) < REST.0 {
             calm += 1;
@@ -266,112 +240,26 @@ fn run(mut m: Mechanism, parts: &[Led], told: &(Mutex<Told>, Condvar), ctx: &egu
     }
 }
 
-/// One step of everything. Whether every soft part is calm.
-fn step(m: &mut Mechanism, parts: &[Led], hand: Pull, show: bool) -> Result<bool, String> {
-    let gone = || "a soft part stopped".to_string();
-    let guess = Arc::new(m.guess());
-    for p in parts {
-        p.orders.send(Order::Lean(guess.clone())).map_err(|_| gone())?;
-    }
-    let mut gives = Vec::with_capacity(parts.len() + 1);
-    let mut still = true;
-    for p in parts {
-        let (give, calm) = p.answers.recv().map_err(|_| gone())?;
-        still &= calm;
-        gives.push(give);
-    }
-    gives.extend(hand.and_then(|(part, point, to)| pulled(m, &guess, part, point, to)));
-    m.step(&gives)?;
-    let now = Arc::new(m.poses());
-    for p in parts {
-        p.orders.send(Order::Follow(now.clone(), show)).map_err(|_| gone())?;
-    }
-    Ok(still)
-}
-
-type Six = [f64; 6];
-/// For each of a soft part's two holds, how it goes (m, rad) with each move and turn (mm, rad) of each
-/// of the two bodies.
-type Ways = [[[Six; 6]; 2]; 2];
-
-/// The two bodies that hold a soft part, and how its holds go with them: a hold that can turn goes
-/// by both.
-fn moved_with(places: &Places, poses: &[(Vec3, Quat)], holds: &[SoftHold], at: &[Mat]) -> ([Option<usize>; 2], Ways) {
-    let of = |i: usize| holds.get(i).and_then(|h| places.body(h.by));
-    let bodies = [of(0), of(1).filter(|b| of(0) != Some(*b))];
-    let mut ways = [[[[0.0; 6]; 6]; 2]; 2];
-    // a micron, and as little a turn: far more than rounding, far less than bends anything
-    const LITTLE: f64 = 1e-3;
-    const TURN: f64 = 1e-5;
-    for (side, body) in bodies.iter().enumerate() {
-        let Some(body) = body else { continue };
-        for dof in 0..6 {
-            let some = if dof < 3 { LITTLE } else { TURN };
-            let there = |by: f64| {
-                let mut poses = poses.to_vec();
-                if let Some((x, q)) = poses.get_mut(*body) {
-                    let axis = [Vec3::X, Vec3::Y, Vec3::Z][dof % 3];
-                    if dof < 3 { *x += axis * by } else { *q = Quat::from_rotation_vector(axis * by).compose(*q) }
-                }
-                soft_places(holds, &|id| places.at(&poses, id))
-            };
-            let (back, on) = (there(-some), there(some));
-            for (e, (a, b)) in back.iter().zip(&on).enumerate().take(at.len().min(2)) {
-                let col = |m: &Mat, c: usize| Vec3::new(m[c][0], m[c][1], m[c][2]);
-                let go = (col(b, 3) - col(a, 3)) * (0.5e-3 / some);
-                // the small turn from one to the other
-                let turn = (0..3).fold(Vec3::ZERO, |t, c| t + col(a, c).cross(col(b, c))) * (0.25 / some);
-                for (r, v) in [go.x, go.y, go.z, turn.x, turn.y, turn.z].into_iter().enumerate() {
-                    ways[e][side][r][dof] = v;
-                }
-            }
-        }
-    }
-    (bodies, ways)
-}
-
-/// What a soft part does to the bodies that hold it, by the work it does as they move (J to mN and mm).
-fn give(bodies: [Option<usize>; 2], ways: &Ways, lean: &Lean) -> Give {
-    let mut out = Give { bodies, force: [[0.0; 6]; 2], stiff: [[[[0.0; 6]; 6]; 2]; 2] };
-    for a in 0..2 {
-        for i in 0..6 {
-            out.force[a][i] = 1e6 * (0..2).map(|e| (0..6).map(|r| ways[e][a][r][i] * lean.force[e][r]).sum::<f64>()).sum::<f64>();
-        }
-    }
-    // the stiffness, half taken to the bodies
-    let mut half = [[[[0.0; 6]; 6]; 2]; 2];
-    for (e, f, b) in [(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)] {
-        for r in 0..6 {
-            for j in 0..6 {
-                half[e][b][r][j] += (0..6).map(|c| lean.stiff[e][f][r][c] * ways[f][b][c][j]).sum::<f64>();
-            }
-        }
-    }
-    for (e, a, b) in [(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)] {
-        for i in 0..6 {
-            for j in 0..6 {
-                out.stiff[a][b][i][j] += 1e6 * (0..6).map(|r| ways[e][a][r][i] * half[e][b][r][j]).sum::<f64>();
-            }
-        }
-    }
-    out
-}
-
 /// The pointer's pull on a point of a part: stiff, and slowed as it comes there, so that it follows
-/// and does not swing about it.
+/// and does not swing about it. What hangs from it freely it also keeps from swinging for long, as a hand would.
 fn pulled(m: &Mechanism, guess: &[(Vec3, Quat)], part: u64, point: Vec3, to: Vec3) -> Option<Give> {
     let body = m.places.body(part)?;
-    let [now, then] = [&m.poses()[..], guess].map(|poses| apply_point(&m.places.at(poses, part), point));
-    let slow = HAND * 0.01;
-    let stiff = HAND + slow / STEP;
+    let poses = m.poses();
+    let [now, then] = [&poses[..], guess].map(|poses| apply_point(&m.places.at(poses, part), point));
+    let (slow, step) = (HAND * 0.01, m.step_size());
+    let stiff = HAND + slow / step;
     let way = to - then;
-    let f = way * (HAND * (AHEAD / way.len().max(1e-9)).min(1.0)) - (then - now) * (slow / STEP);
-    let arm = then - guess.get(body)?.0;
-    let t = arm.cross(f);
+    let f = way * (HAND * (AHEAD / way.len().max(1e-9)).min(1.0)) - (then - now) * (slow / step);
+    let (center, turned) = *guess.get(body)?;
+    let arm = then - center;
+    let steady = m.steadied(body) / step;
+    let t = arm.cross(f) - turned.compose(poses.get(body)?.1.conjugate()).rotation_vector() * steady;
     let mut out = Give { bodies: [Some(body), None], force: [[f.x, f.y, f.z, t.x, t.y, t.z], [0.0; 6]], stiff: [[[[0.0; 6]; 6]; 2]; 2] };
     // how the point goes with each move and turn of the body
     let ways: [Vec3; 6] = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::X.cross(arm), Vec3::Y.cross(arm), Vec3::Z.cross(arm)];
     out.stiff[0][0] = ways.map(|a| ways.map(|b| stiff * a.dot(b)));
+    let [_, _, _, x, y, z] = &mut out.stiff[0][0];
+    (x[3], y[4], z[5]) = (x[3] + steady, y[4] + steady, z[5] + steady);
     Some(out)
 }
 
@@ -503,6 +391,8 @@ mod tests {
     use serde_json::{Value, json};
     use solidcraft_engine::geom::Aabb3;
 
+    use crate::dialogs::Kind;
+    use crate::dialogs_motion::Mo;
     use crate::scenario::Harness;
 
     fn run(h: &mut Harness, id: &str, p: Value) {
@@ -527,6 +417,78 @@ mod tests {
         panic!("{what}: not in a minute, now {}", high(h, tip));
     }
 
+    /// The pointer presses on the point `from` of the design and goes to `to`. Gives the release there.
+    fn press_and_go(h: &mut Harness, from: [f64; 3], to: [f64; 3]) -> egui::Event {
+        let mut screen = |p: [f64; 3]| {
+            let [x, y] = h.at(&json!({"world": p})).expect("on screen");
+            egui::pos2(x as f32, y as f32)
+        };
+        let (a, b) = (screen(from), screen(to));
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(press(a, true));
+        h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
+        press(b, false)
+    }
+
+    fn on_the_gpu(h: &mut Harness) {
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+    }
+
+    /// A study's step with forces on is where the joint goes, and the picture is drawn by moving the parts: with the
+    /// study's window open too, no frame places every body again.
+    #[test]
+    fn a_studys_step_leads_the_joint_and_no_body_is_placed_again() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (name, x) in [("Base", 0), ("Arm", 30)] {
+            run(&mut h, "component.activate", json!({"component": "root"}));
+            run(&mut h, "component.create", json!({"name": name}));
+            run(&mut h, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]}));
+        }
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "occurrence.ground", json!({"occurrence": "Base", "grounded": true}));
+        let on = |o: &str, at: [i32; 3]| json!({"occurrence": o, "face": at});
+        run(&mut h, "joint.create", json!({"type": "revolute", "a": on("Base", [10, 10, 10]), "b": on("Arm", [40, 10, 0]), "name": "Hinge"}));
+        run(&mut h, "motion.study", json!({"name": "Swing", "steps": 4, "keys": [{"joint": "Hinge", "points": [[0, 0], [4, 90]]}]}));
+        h.call("ui.view", json!({"view": "top"}));
+        // the arm is left of the study's window
+        (h.app.cam.distance, h.app.cam.target) = (250.0, Vec3::new(70.0, 10.0, 10.0));
+        on_the_gpu(&mut h);
+        run(&mut h, "motion.forces", json!({"on": true, "floor": false, "hold": true}));
+        h.call("ui.start", json!({"command": "motion.study", "params": {"study": "Swing"}}));
+        h.frames(3);
+        let Some(Kind::Motion(Mo::MotionStudy { step, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no Motion Study window") };
+        *step = 2.0;
+        let angle = |h: &Harness| h.app.session.forces.as_ref().and_then(|f| f.values.first()?.1.first().copied()).unwrap_or(0.0).to_degrees();
+        let goes = |h: &mut Harness, what: &str, is: &dyn Fn(f64) -> bool| {
+            for _ in 0..600 {
+                h.frames(1);
+                if is(angle(h)) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("{what}: {}", angle(h));
+        };
+        let there = |v: f64| (v - 45.0).abs() < 1.0;
+        goes(&mut h, "it holds where the step has it", &there);
+        assert!(super::super::joint_motions::world(&h.app).is_some(), "drawn by moving the parts");
+        // pulled all the same, with the window open: it gives way, and goes back to the step
+        let release = press_and_go(&mut h, [19.0, 10.0, 20.0], [10.0, 19.0, 20.0]);
+        goes(&mut h, "the arm comes after the pointer", &|v| (v - 45.0).abs() > 15.0);
+        assert!(super::pulling(&h.app) && h.app.viewport.boxsel.is_none() && h.app.dialog.is_some(), "the arm is pulled, nothing else");
+        h.app.synthetic.push(release);
+        goes(&mut h, "it goes back to the step", &there);
+    }
+
     /// A block on the end of a rubber bar, on a floor with its base: forces on, it lies there.
     /// Without the floor it sinks until the bar holds it, comes after the pointer and goes back; off, it is
     /// where the design has it, and nothing was saved.
@@ -547,22 +509,21 @@ mod tests {
         run(&mut h, "soft.set", json!({"component": "Bar", "stiffness": 2}));
         h.call("ui.view", json!({"view": "front"}));
         h.app.cam.distance = 250.0;
-        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
-            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-            depth: None,
-            samples: 1,
-            tess: false,
-            oit: false,
-            edges: false,
-        });
+        on_the_gpu(&mut h);
         let tip = h.app.session.doc.occurrences.last().unwrap().id;
         let (design, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
         run(&mut h, "motion.forces", json!({"on": true}));
-        for _ in 0..40 {
+        let running = |h: &Harness| h.app.viewport.mechanics.running.as_ref().map(|r| (r.floor.is_some(), r.shown > 0));
+        // it starts when the bar is measured, however busy the computer is; then two seconds of it
+        let mut left = 40;
+        for _ in 0..1200 {
             h.frames(1);
             std::thread::sleep(std::time::Duration::from_millis(50));
+            left -= i32::from(running(&h) == Some((true, true)));
+            if left == 0 {
+                break;
+            }
         }
-        let running = |h: &Harness| h.app.viewport.mechanics.running.as_ref().map(|r| (r.floor.is_some(), r.shown > 0));
         let ground =
             |h: &Harness, z: f64| super::super::ground_height(&h.app, Aabb3 { min: Vec3::new(-10.0, -4.0, z), max: Vec3::new(70.0, 4.0, 50.0) });
         assert!((ground(&h, 30.0) - ground(&h, 0.0)).abs() < 0.1 && ground(&h, -5.0) > -1.0, "the shadow stays on it, whatever is lifted off it");
@@ -584,21 +545,13 @@ mod tests {
             }
         }
         assert!(rest > 20 && last < -0.5 && last > -40.0, "the bar holds it: {last}");
-        let mut screen = |p: [f64; 3]| {
-            let [x, y] = h.at(&json!({"world": p})).expect("on screen");
-            egui::pos2(x as f32, y as f32)
-        };
-        let (a, b) = (screen([65.0, -4.0, last + 4.0]), screen([65.0, -4.0, last + 24.0]));
-        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        h.app.synthetic.push(egui::Event::PointerMoved(a));
-        h.app.synthetic.push(press(a, true));
-        h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
+        let release = press_and_go(&mut h, [65.0, -4.0, last + 4.0], [65.0, -4.0, last + 24.0]);
         until(&mut h, tip, "the block comes after the pointer", |z| z > last + 15.0);
         assert!(
             super::pulling(&h.app) && h.app.viewport.joint_drag.is_none() && h.app.viewport.boxsel.is_none(),
             "the block is pulled, nothing else"
         );
-        h.app.synthetic.push(press(b, false));
+        h.app.synthetic.push(release);
         until(&mut h, tip, "the block goes back", |z| (z - last).abs() < 1.0);
         run(&mut h, "motion.forces", json!({"on": false}));
         h.frames(2);

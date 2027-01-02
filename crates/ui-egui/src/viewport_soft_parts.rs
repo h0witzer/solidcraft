@@ -26,8 +26,8 @@ use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, Sof
 use solidcraft_engine::geom::{Aabb3, Mesh};
 use solidcraft_viewport::vec::Vec3Ops;
 
-use super::forces::{Lead, Order};
 use super::laid_cables::{self, Laid};
+use super::soft_led::Lead;
 use super::{GpuScene, Pos2, Proj, SolveApp, c4, forces, look_color};
 use crate::gpu::{BlockBuilder, BlockBytes, MovingLayer, PaletteIndex, SceneBlock, SceneSlot};
 
@@ -102,14 +102,14 @@ struct Told {
     to: Vec<Place>,
     hand: Hand,
     ended: bool,
-    /// Forces are on: the mechanism's thread leads this one from here on.
+    /// Forces are on: the mechanism has the part from here on.
     lead: Option<Lead>,
     part: Option<Measured>,
     bent: Option<Arc<Bent>>,
 }
 
 /// The vertex of a bent mesh the pointer has hold of, and where it pulls it.
-type Hand = Option<(usize, V3)>;
+pub(super) type Hand = Option<(usize, V3)>;
 
 /// A part's own thread. It ends with this.
 struct Runner {
@@ -128,7 +128,7 @@ impl Runner {
     fn start(measure: impl FnOnce() -> Measured + Send + 'static, around: Around, bow: V3, to: Vec<Place>, ctx: egui::Context) -> Option<Runner> {
         let told = Arc::new((Mutex::new(Told { to, ..Told::default() }), Condvar::new()));
         let mine = told.clone();
-        std::thread::Builder::new().name("soft part".into()).spawn(move || run(measure, &around, bow, &mine, &ctx)).ok()?;
+        std::thread::Builder::new().name("soft part".into()).spawn(move || run(measure, &around, bow, mine, ctx)).ok()?;
         Some(Runner { told })
     }
 
@@ -150,7 +150,34 @@ impl Runner {
     }
 }
 
-fn run(measure: impl FnOnce() -> Measured, around: &Around, bow: V3, told: &(Mutex<Told>, Condvar), ctx: &egui::Context) {
+/// A part that bends, and what it tells the window: its own thread has it, or while forces are on the mechanism.
+pub(super) struct Bending {
+    pub soft: Soft,
+    told: Arc<(Mutex<Told>, Condvar)>,
+    ctx: egui::Context,
+    serial: u64,
+}
+
+impl Bending {
+    /// The window shows it as it is now.
+    pub(super) fn show(&mut self) {
+        let (mut verts, mut normals) = (Vec::new(), Vec::new());
+        self.soft.shape(&mut verts, &mut normals);
+        self.serial += 1;
+        let mut bounds = Aabb3::EMPTY;
+        verts.iter().for_each(|v| bounds.add(millimeters(v)));
+        let bent = Bent { verts, normals, at: self.soft.holds(), bounds, serial: self.serial, mesh: OnceLock::new() };
+        self.told.0.lock().unwrap_or_else(|e| e.into_inner()).bent = Some(Arc::new(bent));
+        self.ctx.request_repaint();
+    }
+
+    /// What the pointer does with it.
+    pub(super) fn hand(&self) -> Hand {
+        self.told.0.lock().unwrap_or_else(|e| e.into_inner()).hand
+    }
+}
+
+fn run(measure: impl FnOnce() -> Measured, around: &Around, bow: V3, told: Arc<(Mutex<Told>, Condvar)>, ctx: egui::Context) {
     let lock = || told.0.lock().unwrap_or_else(|e| e.into_inner());
     let part = measure();
     lock().part = Some(part.clone());
@@ -162,44 +189,35 @@ fn run(measure: impl FnOnce() -> Measured, around: &Around, bow: V3, told: &(Mut
     let mut soft = Soft::among(part, first, &holds, &around.others.iter().map(solid).collect::<Vec<_>>());
     soft.bow(bow);
     let (mut last, mut shown) = (Instant::now(), false);
-    let mut serial = 0;
-    let mut show = |soft: &Soft| {
-        let (mut verts, mut normals) = (Vec::new(), Vec::new());
-        soft.shape(&mut verts, &mut normals);
-        serial += 1;
-        let mut bounds = Aabb3::EMPTY;
-        verts.iter().for_each(|v| bounds.add(millimeters(v)));
-        lock().bent = Some(Arc::new(Bent { verts, normals, at: soft.holds(), bounds, serial, mesh: OnceLock::new() }));
-        ctx.request_repaint();
-    };
+    let mut part = Bending { soft, told: told.clone(), ctx, serial: 0 };
     loop {
         let (to, hand, ended, lead) = {
             let mut t = lock();
             // it is led from where its joints have it, not on its way there
-            let lead = if shown && !soft.behind(&t.to) { t.lead.take() } else { None };
+            let lead = if shown && !part.soft.behind(&t.to) { t.lead.take() } else { None };
             (t.to.clone(), t.hand, t.ended, lead)
         };
         if ended {
             return;
         }
         if let Some(lead) = lead {
-            led(&mut soft, &lead, || lock().hand, &mut show);
-            last = Instant::now();
+            let Ok(back) = lead.lend(part).recv() else { return };
+            (part, last) = (back, Instant::now());
             continue;
         }
         let start = Instant::now();
         let gone = start.duration_since(last).as_secs_f32().clamp(1.0 / 120.0, 1.0 / 30.0);
         last = start;
-        soft.pull(hand);
-        let moves = soft.go(&to, gone);
+        part.soft.pull(hand);
+        let moves = part.soft.go(&to, gone);
         // The way from straight to where its joints hold it is not shown.
-        if !shown && moves && soft.behind(&to) {
+        if !shown && moves && part.soft.behind(&to) {
             last = Instant::now().checked_sub(Duration::from_millis(33)).unwrap_or(last);
             continue;
         }
         if moves || !shown {
             shown = true;
-            show(&soft);
+            part.show();
             if let Some(rest) = Duration::from_millis(8).checked_sub(start.elapsed()) {
                 std::thread::sleep(rest);
             }
@@ -207,26 +225,6 @@ fn run(measure: impl FnOnce() -> Measured, around: &Around, bow: V3, told: &(Mut
             let t = lock();
             let _unused = told.1.wait_while(t, |t| t.to == to && t.hand == hand && !t.ended && t.lead.is_none());
             last = Instant::now().checked_sub(Duration::from_millis(16)).unwrap_or(last);
-        }
-    }
-}
-
-/// Forces on: the part goes step by step with the mechanism that holds it, until that ends.
-fn led(soft: &mut Soft, lead: &Lead, hand: impl Fn() -> Hand, show: &mut impl FnMut(&Soft)) {
-    while let Ok(order) = lead.orders.recv() {
-        match order {
-            Order::Lean(poses) => {
-                soft.pull(hand());
-                if lead.answers.send((lead.give(soft, &poses), soft.calm())).is_err() {
-                    return;
-                }
-            }
-            Order::Follow(poses, shown) => {
-                lead.follow(soft, &poses);
-                if shown {
-                    show(soft);
-                }
-            }
         }
     }
 }
@@ -357,9 +355,9 @@ pub(super) fn measured(app: &SolveApp) -> bool {
     (found && measuring(app).is_none()) || !now.doc.any_soft()
 }
 
-/// Forces are on: each soft part's thread is led from here on, by what `by` makes of its holds and the
+/// Forces are on: each soft part's thread lends it from here on, to what `by` makes of its holds and the
 /// other parts it touches. One that stays as modeled does nothing.
-pub(super) fn led_by(app: &SolveApp, mut by: impl FnMut(&[SoftHold], &[u64]) -> Lead) {
+pub(super) fn lend_to(app: &SolveApp, mut by: impl FnMut(&[SoftHold], &[u64]) -> Lead) {
     for l in app.viewport.soft_parts.live.values() {
         if l.runner.told(|t| matches!(t.part, Some(Ok(_)))) {
             // it starts where its holders are shown now, which may be far from where they were last

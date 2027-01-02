@@ -1907,7 +1907,8 @@ pub struct CapturePositionResult {
     pub captured: usize,
     /// How many joints had their current values saved, for Revert Position to put back.
     pub joints: usize,
-    /// The timeline feature created, when at least one move or joint was captured.
+    /// The timeline feature created, when at least one move or joint was captured. In a design with soft
+    /// parts, where a drag left the parts is saved without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature: Option<u64>,
     /// The occurrences whose move was not kept, by name: the joints put them back where they hold

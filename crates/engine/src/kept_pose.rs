@@ -48,9 +48,11 @@ impl Session {
         }
     }
 
-    /// Writes the kept pose into the design, as the drag that left it would have.
-    pub(crate) fn save_kept_pose(&mut self) {
-        let Some(pose) = self.kept_pose().cloned() else { return };
+    /// Writes the kept pose into the design, as the drag that left it would have. How many parts and joints
+    /// it moved, if there is one.
+    pub(crate) fn save_kept_pose(&mut self) -> Option<(usize, usize)> {
+        let pose = self.kept_pose().cloned()?;
+        let (moved, mut driven) = (moved_between(&self.doc, &pose).len(), 0);
         self.end_play_preview();
         let mut bases = std::mem::take(&mut self.pending_joint_bases);
         let doc = self.doc_mut();
@@ -59,6 +61,7 @@ impl Session {
                 let saved = || (j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len()));
                 bases.entry(j.id).or_insert_with(saved);
                 j.values.clone_from(&posed.values);
+                driven += 1;
             }
         }
         for posed in &pose.occurrences {
@@ -67,5 +70,6 @@ impl Session {
             }
         }
         self.pending_joint_bases = bases;
+        Some((moved, driven))
     }
 }

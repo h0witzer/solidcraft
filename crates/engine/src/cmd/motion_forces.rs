@@ -52,6 +52,9 @@ const GLIDES: f64 = 3.0;
 const CATCHES_UP: f64 = 12.0;
 /// What one part rubs on the floor with: wood on wood, rubber more, steel less.
 const FRICTION: f64 = 0.7;
+/// A hand keeps what it holds from swinging under it: it gives way to the whole weight across the whole size in this
+/// many seconds for each rad.
+const STEADIES: f64 = 0.035;
 
 /// What the mechanism runs with. The session's only, never saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,6 +126,8 @@ pub struct Mechanism {
     live: Live,
     floor: Option<Floor>,
     held: Vec<Held>,
+    /// How hard a hand that pulls each body turns against its turning (mN·mm for each rad/s).
+    steadied: Vec<f64>,
     map: Mapping,
     pub places: Arc<Places>,
     /// What the solver said of each joint at the start, to count its turns as the design does.
@@ -193,7 +198,11 @@ fn rigid(turn: &Mat3, at: Vec3) -> Mat {
 impl Session {
     /// Whether each joint holds where it is while forces are on.
     pub fn joints_hold(&self) -> bool {
-        self.forces_with.hold.unwrap_or_else(|| self.doc.any_soft() && self.doc.soft_occurrences().is_empty())
+        self.forces_with.hold.unwrap_or_else(|| self.only_cables_soft())
+    }
+    /// Cables are soft, and nothing else is: they weigh little, and their ends go along with what they are on.
+    pub fn only_cables_soft(&self) -> bool {
+        self.doc.any_soft() && self.doc.soft_occurrences().is_empty()
     }
 
     /// The design as it is shown, as a mechanism that runs in steps of `step` seconds: its soft parts
@@ -227,12 +236,12 @@ impl Session {
         let low = lowest(&corners, |_| true);
         let floor = match floor {
             Some(said) => said,
-            None => {
-                let map = found(Some(&ties))?.1;
+            // nothing grounded holds anything: all of it stands
+            None => found(Some(&ties)).map_or(true, |(_, map)| {
                 let hangs = |o: u64| map.group_of.get(&o).is_some_and(|g| map.bodies.contains_key(g)) || soft.iter().any(|(id, _)| *id == o);
                 // as low as what stands there, or nothing does
                 lowest(&corners, |o| !hangs(o)) < low + 0.1 || !corners.iter().any(|(o, _)| !hangs(*o))
-            }
+            }),
         };
         let (mut model, mut map) = found(if floor { None } else { Some(&ties) })?;
         let left_out = inputs::dynamics(&map, &mut model);
@@ -249,15 +258,32 @@ impl Session {
         let size = if moving.is_empty() { 1.0 } else { moving.diagonal().max(1.0) };
         let wrong = |e: solidcraft_dynamics::DynamicsError| bad(CMD, e.to_string());
         let mut live = Live::new(&model, step).map_err(wrong)?;
+        let on = |id: &u64| map.group_of.get(id).and_then(|g| map.bodies.get(g)).map(|p| p.index);
+        let steady = STEADIES * live.weight().1 * size;
+        let steadied =
+            ties_to_ground(&model, ties.iter().map(|tie| tie.iter().map(on).collect())).iter().map(|tied| if *tied { 0.0 } else { steady }).collect();
         let first = live.values();
         touch.values_mut().for_each(|points| *points = solidcraft_dynamics::corners(points));
         let under = floor.then(|| low.min(0.0));
         let held = if hold { held(&map, &model, &mut live, size, under.map(|height| (&touch, height))).map_err(wrong)? } else { Vec::new() };
         let floor = under.map(|height| Floor::new(&live, height, FRICTION, touch.into_iter().collect()));
-        let body = |id: u64| map.group_of.get(&id).and_then(|g| map.bodies.get(g)).map(|p| p.index);
-        let placed = doc.occurrences.iter().map(|o| (o.id, (body(o.id), o.parent, joints::occurrence_world(&doc, o.id)))).collect();
-        Ok(Mechanism { first, live, floor, held, map, places: Arc::new(Places { start, placed }) })
+        let placed = doc.occurrences.iter().map(|o| (o.id, (on(&o.id), o.parent, joints::occurrence_world(&doc, o.id)))).collect();
+        Ok(Mechanism { first, live, floor, held, steadied, map, places: Arc::new(Places { start, placed }) })
     }
+}
+
+/// Whether anything ties each body to what stays: joints, or `others`, each the bodies that one soft part is held by.
+fn ties_to_ground(model: &Model, others: impl Iterator<Item = Vec<Option<usize>>>) -> Vec<bool> {
+    let ties: Vec<Vec<Option<usize>>> = model.joints.iter().map(|j| vec![j.a.body, j.b.body]).chain(others).collect();
+    let mut tied = vec![false; model.bodies.len()];
+    // one after the other, until it reaches no further
+    while let Some(next) = ties.iter().find(|tie| {
+        let to = |b: &Option<usize>| b.is_none_or(|b| tied.get(b).copied().unwrap_or(true));
+        tie.iter().any(to) && !tie.iter().all(to)
+    }) {
+        next.iter().flatten().for_each(|b| tied.iter_mut().skip(*b).take(1).for_each(|t| *t = true));
+    }
+    tied
 }
 
 /// Every joint value that nothing else sets or drives holds from now on, against the whole weight over `size` (mm), the
@@ -329,12 +355,21 @@ impl Places {
 }
 
 impl Mechanism {
+    /// How long a step is (s).
+    pub fn step_size(&self) -> f64 {
+        self.live.step_size()
+    }
     /// Where each body would be after the next step if nothing held it ([`Live::guess`]).
     pub fn guess(&self) -> Vec<(Vec3, Quat)> {
         self.live.guess()
     }
     pub fn poses(&self) -> Vec<(Vec3, Quat)> {
         self.live.poses()
+    }
+    /// How hard a hand that pulls `body` turns against its turning (mN·mm for each rad/s): what nothing ties to
+    /// anything that stays would swing under it for long.
+    pub fn steadied(&self, body: usize) -> f64 {
+        self.steadied.get(body).copied().unwrap_or(0.0)
     }
     /// Runs one step with what the soft parts and the pointer do to the bodies, and the floor.
     pub fn step(&mut self, gives: &[Give]) -> std::result::Result<(), String> {

@@ -7,6 +7,7 @@ use solidcraft_derive::json;
 use crate::Session;
 use cad_values::Vec3;
 use solidcraft_dynamics::Give;
+use solidcraft_geom::{MeshGeom as _, Vec3Geom as _};
 
 const STEP: f64 = 1.0 / 960.0;
 
@@ -69,6 +70,16 @@ fn what_nothing_ties_to_the_ground_stays() {
     assert_eq!(m.places.body(loose), None);
     let moves = m.moves(&m.poses());
     assert_eq!(moves.len(), 1, "the bar alone moved: {:?}", moves.keys());
+}
+
+/// Without anything grounded there is a floor, and every part can move on it.
+#[test]
+fn nothing_grounded_stands_on_the_floor() {
+    let mut s = Session::default();
+    part(&mut s, "One", false, [10.0; 3], [0.0; 3]);
+    part(&mut s, "Two", false, [10.0; 3], [40.0, 0.0, 5.0]);
+    let on = run(&mut s, "motion.forces", json!({}));
+    assert_eq!((&on["floor"], &on["moving"]), (&json!(true), &json!(2)), "{on}");
 }
 
 #[test]
@@ -230,6 +241,12 @@ fn a_joint_that_holds_comes_back_and_goes_where_it_is_told() {
 #[test]
 fn a_kept_pose_is_shown_until_undo_or_captured() {
     let mut s = swinging();
+    // a cable tied to the bar, which goes along with it
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let on = |p: [i32; 3]| json!({"occurrence": "Bar", "point": p});
+    run(&mut s, "route.create", json!({"name": "Wire", "od": 2, "anchors": [on([-20, 0, -20]), on([-60, 0, -40])]}));
+    run(&mut s, "route.body", json!({"route": "Wire", "body_name": "Wire"}));
+    let wire = |s: &Session| s.world_state().unwrap().body("Wire").unwrap().mesh().bounds();
     let mut posed = (*s.doc).clone();
     let bar = s.doc.occurrences.iter().find(|o| !o.grounded).unwrap().id;
     let (design, undo) = (s.doc.clone(), s.undo.len());
@@ -245,6 +262,7 @@ fn a_kept_pose_is_shown_until_undo_or_captured() {
     let keep = |s: &mut Session| s.keep_pose(world.clone(), posed.clone());
     keep(&mut s);
     assert!(s.kept_pose().is_some() && s.drag_moves().keys().eq([&bar]));
+    let along = wire(&s);
     assert!(std::sync::Arc::ptr_eq(&design, &s.doc) && s.undo.len() == undo, "nothing of it is saved");
     // forces go on from there, its joint too, and off it is there again
     run(&mut s, "motion.forces", json!({"on": true}));
@@ -254,14 +272,24 @@ fn a_kept_pose_is_shown_until_undo_or_captured() {
     assert!(s.kept_pose().is_some() && s.drag_moves().keys().eq([&bar]));
     assert_eq!(run(&mut s, "edit.undo", json!({}))["undone"], json!("Drag"));
     assert!(s.kept_pose().is_none() && s.drag_moves().is_empty() && s.undo.len() == undo && std::sync::Arc::ptr_eq(&design, &s.doc));
-    keep(&mut s);
-    run(&mut s, "component.revert_position", json!({}));
-    assert!(s.kept_pose().is_none() && s.undo.len() == undo);
-    keep(&mut s);
-    run(&mut s, "component.capture_position", json!({}));
-    assert!(s.kept_pose().is_none() && s.undo.len() == undo + 1);
-    let (joint, at) = (&s.doc.assembly.joints[0], s.doc.occurrences.iter().find(|o| o.id == bar).unwrap().transform);
-    assert!((joint.values[0].to_degrees() - 30.0).abs() < 1e-9 && at == posed.occurrences.iter().find(|o| o.id == bar).unwrap().transform);
-    run(&mut s, "edit.undo", json!({}));
-    assert!(std::sync::Arc::ptr_eq(&design, &s.doc), "one step");
+    // the same when a large design has the command run on a copy beside the window
+    let beside = |s: &mut Session, id: &str| {
+        let done = s.scratch().compute_commands(&[(id.to_owned(), json!({}))], None).unwrap();
+        s.accept_commands(done).unwrap();
+    };
+    for there in [false, true] {
+        let go = |s: &mut Session, id: &str| if there { beside(s, id) } else { drop(run(s, id, json!({}))) };
+        keep(&mut s);
+        go(&mut s, "component.revert_position");
+        assert!(s.kept_pose().is_none() && s.drag_moves().is_empty() && s.undo.len() == undo, "{there}");
+        keep(&mut s);
+        go(&mut s, "component.capture_position");
+        assert!(s.kept_pose().is_none() && s.drag_moves().is_empty() && s.undo.len() == undo + 1, "{there}");
+        let (joint, at) = (&s.doc.assembly.joints[0], s.doc.occurrences.iter().find(|o| o.id == bar).unwrap().transform);
+        assert!((joint.values[0].to_degrees() - 30.0).abs() < 1e-9 && at == posed.occurrences.iter().find(|o| o.id == bar).unwrap().transform);
+        let now = wire(&s);
+        assert!((now.min - along.min).length() + (now.max - along.max).length() < 1e-6, "{now:?} for {along:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(std::sync::Arc::ptr_eq(&design, &s.doc), "one step");
+    }
 }
