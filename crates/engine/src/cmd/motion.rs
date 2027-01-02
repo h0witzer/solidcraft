@@ -2024,11 +2024,44 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
         s.play_preview =
             Some(crate::PlayPreview { design: s.doc.clone(), world: world?, pending: s.pending_moves.clone(), poses: false, warm: None, pose: None });
     }
+    let StudyStep { moves, poses, warm, reply } = solved_step(s, raw, step, s.play_preview.as_ref().and_then(|p| p.warm.as_ref()), cmd)?;
+    s.drag_preview = Some(crate::DragPreview { design: s.doc.clone(), moves });
+    if let Some(preview) = s.play_preview.as_mut() {
+        preview.warm = warm;
+        // Shown poses only replace ones this preview showed, never ones a dialog shows.
+        if poses.is_some() || preview.poses {
+            preview.poses = poses.is_some();
+            s.pending_poses = poses;
+        }
+    }
+    Ok(reply)
+}
+
+/// A step of a study solved over a design, which stays as it is: nothing of it is built again.
+#[derive(Debug)]
+pub struct StudyStep {
+    /// Where the step shows the occurrences it moves, in their parents.
+    pub moves: BTreeMap<u64, Mat>,
+    /// The poses it shows in place of the design's own (`None`: the design's).
+    pub poses: Option<Vec<joints::PlacedPose>>,
+    /// Where a later step may start from.
+    pub warm: Option<crate::WarmStart>,
+    reply: Value,
+}
+
+/// `step` of the study `study` on `s` (an id or a name; joint keys only), solved from `warm` where that stands in
+/// for the design: what `motion.play` shows with `preview`.
+pub fn study_step(s: &Session, study: &Value, step: f64, warm: Option<&crate::WarmStart>) -> Result<StudyStep> {
+    let cmd = "motion.play";
+    let raw = s.doc.assembly.studies.get(study_index(s, &json!({ "study": study }), cmd)?).ok_or_else(|| bad(cmd, "study"))?;
+    s.doc.runs_on.run(|| solved_step(s, raw, step.clamp(0.0, f64::from(raw.steps)), warm, cmd))
+}
+
+fn solved_step(s: &Session, raw: &MotionStudy, step: f64, warm: Option<&crate::WarmStart>, cmd: &str) -> Result<StudyStep> {
     // A copy solves from the design's own poses, or from the pose the last step left when that is
     // the same and nearer (`motion_warm`): a step after another follows the crank a few degrees,
     // not the whole way from the design again.
     let study = json!(raw.id);
-    let warm = s.play_preview.as_ref().and_then(|p| p.warm.as_ref());
     let mut sc = super::motion_warm::study_step_copy(s, &study, step, warm);
     let m = resolve_study(&sc, raw, cmd)?;
     let want = values_at(&sc, &m, step, cmd)?;
@@ -2053,21 +2086,10 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
     let poses = (sc.doc.assembly.poses != s.doc.assembly.poses).then(|| sc.doc.assembly.poses.clone());
     let moved = !moves.is_empty() || poses.is_some();
     let unmoved = unmoved_joints(&sc, &sol, &keyed(&m));
-    s.drag_preview = Some(crate::DragPreview { design: s.doc.clone(), moves });
-    if let Some(preview) = s.play_preview.as_mut() {
-        // Shown poses only replace ones this preview showed, never ones a dialog shows.
-        if poses.is_some() || preview.poses {
-            preview.poses = poses.is_some();
-            s.pending_poses = poses;
-        }
-    }
     let drive = drive_report(cmd, out)?;
     let reply = typed_reply(cmd, StudyPlayed { drive, moved, positions: Vec::new(), unmoved, param_warnings: Vec::new() })?;
     let warm = super::motion_warm::warm_start_after(s, &study, step, &sc, &reply);
-    if let Some(preview) = s.play_preview.as_mut() {
-        preview.warm = warm;
-    }
-    Ok(reply)
+    Ok(StudyStep { moves, poses, warm, reply })
 }
 
 impl Session {

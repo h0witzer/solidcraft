@@ -245,7 +245,7 @@ struct StudyCopy {
     session: Arc<Session>,
     study: Value,
     /// The pose the last step solved left, for a nearer step to start from
-    /// ([`solidcraft_engine::study_step_copy`]).
+    /// ([`solidcraft_engine::study_step`]).
     warm: Option<solidcraft_engine::WarmStart>,
     /// The steps played on this copy from the shown one on, filled ahead of the dialog by a
     /// `study poses` thread while any clone of the copy is kept ([`fill_step_poses`]).
@@ -379,15 +379,6 @@ impl StepPoses {
     }
 }
 
-/// A step as `posed` shows it over `design`: the occurrences it places otherwise, and its poses
-/// when they are not the design's own.
-fn step_pose(design: &Document, posed: &Document) -> StepPose {
-    let was: std::collections::HashMap<u64, Mat> = design.occurrences.iter().map(|o| (o.id, o.transform)).collect();
-    let placed = posed.occurrences.iter().filter(|o| was.get(&o.id) != Some(&o.transform)).map(|o| (o.id, o.transform)).collect();
-    let shown = &posed.assembly.poses;
-    (placed, (shown != &design.assembly.poses).then(|| shown.clone()))
-}
-
 /// `pose` as the preview shows it: its placements over `base`, the moves shown before the dialog
 /// showed a pose of its own. Not over the pose it showed last: a part this pose puts back where
 /// the design has it would stay where that pose left it (#13511).
@@ -397,20 +388,15 @@ fn over(base: &BTreeMap<u64, Mat>, pose: &StepPose) -> StudyPose {
     (moves, pose.1.clone())
 }
 
-/// Play `step` of `study` on the copy `session`, made of `design`, from `warm` when it may stand
-/// in for the design ([`solidcraft_engine::study_step_copy`]); with where the step leaves the
-/// copy, for the next step to start from.
-fn play_step(
-    design: &Document,
-    session: &Session,
-    study: &Value,
-    step: u32,
-    warm: Option<&solidcraft_engine::WarmStart>,
-) -> Result<(StepPose, Option<solidcraft_engine::WarmStart>), String> {
-    let mut sc = solidcraft_engine::study_step_copy(session, study, f64::from(step), warm);
-    let reply = sc.execute("motion.play", &json!({"study": study, "step": step})).map_err(|e| e.to_string())?;
-    let next = solidcraft_engine::warm_start_after(session, study, f64::from(step), &sc, &reply);
-    Ok((step_pose(design, &sc.doc), next))
+/// A step as played, and where a later one may start from.
+pub(crate) type Played = (StepPose, Option<solidcraft_engine::WarmStart>);
+
+/// Play `step` of `study` over the copy `session`, from `warm` when it may stand in for the design. Only its joints
+/// are solved ([`solidcraft_engine::study_step`]): applying each step built the cables tied to the parts again, and
+/// play ran seconds ahead of what it showed.
+fn play_step(session: &Session, study: &Value, step: u32, warm: Option<&solidcraft_engine::WarmStart>) -> Result<Played, String> {
+    let played = solidcraft_engine::study_step(session, study, f64::from(step), warm).map_err(|e| e.to_string())?;
+    Ok(((played.moves.into_iter().collect(), played.poses), played.warm))
 }
 
 /// Of the warm starts `a` and `b`, the one posed nearer `step`.
@@ -438,7 +424,7 @@ fn fill_step_poses(copy: &StudyCopy, playing: bool) {
         return;
     }
     let poses = Arc::downgrade(&copy.poses);
-    let (design, session, study) = (copy.design.clone(), copy.session.clone(), copy.study.clone());
+    let (session, study) = (copy.session.clone(), copy.study.clone());
     let mut warm = {
         let listed = copy.poses.listed();
         nearer(copy.warm.as_ref(), listed.warm.as_ref(), listed.shown).cloned()
@@ -452,7 +438,7 @@ fn fill_step_poses(copy: &StudyCopy, playing: bool) {
                 Next::Stop => return,
             };
             drop(made);
-            let Ok((pose, next)) = play_step(&design, &session, &study, step, warm.as_ref()) else { return };
+            let Ok((pose, next)) = play_step(&session, &study, step, warm.as_ref()) else { return };
             warm = next;
             let Some(made) = poses.upgrade() else { return };
             made.put(step, pose);
@@ -1028,15 +1014,13 @@ pub(crate) type StudyPose = (BTreeMap<u64, Mat>, Option<Vec<PlacedPose>>);
 enum Start {
     /// The copy's list: its thread played the step ahead ([`fill_step_poses`]), or it landed before.
     Listed(Arc<StepPose>),
-    /// A scratch copy to play the step on, the study's id on it, and the design of the
-    /// [`StudyCopy`] it comes from.
-    Play(Box<Session>, Value, Arc<Document>),
+    /// The [`StudyCopy`]'s session to play the step over, the study's id on it, and where to start from.
+    Play(Arc<Session>, Value, Option<solidcraft_engine::WarmStart>),
 }
 
 /// Where to take `step` of the study from: the list of the copy kept for the study's parameters of
-/// `generation` (made first when there is none), else a copy of that copy, posed where a step left
-/// it when that is the same pose and nearer ([`solidcraft_engine::study_step_copy`]): the dialog's
-/// last step or its thread's, whichever is nearer.
+/// `generation` (made first when there is none), else that copy, from where the dialog's last step
+/// left it or its thread's, whichever is nearer.
 fn study_start(app: &SolveApp, params: &Value, generation: u64, step: u32, total: u32, copy: &mut Option<StudyCopy>) -> Result<Start, String> {
     let s = &app.session;
     let model = s.model.state();
@@ -1065,40 +1049,34 @@ fn study_start(app: &SolveApp, params: &Value, generation: u64, step: u32, total
         return Ok(Start::Listed(pose));
     }
     let listed = made.poses.listed();
-    let warm = nearer(made.warm.as_ref(), listed.warm.as_ref(), step);
-    let sc = solidcraft_engine::study_step_copy(&made.session, &made.study, f64::from(step), warm);
+    let warm = nearer(made.warm.as_ref(), listed.warm.as_ref(), step).cloned();
     drop(listed);
-    Ok(Start::Play(Box::new(sc), made.study.clone(), made.session.doc.clone()))
+    Ok(Start::Play(made.session.clone(), made.study.clone(), warm))
 }
 
-/// The copy a step was played on and `motion.play`'s reply, for a later step to start from.
-pub(crate) type Played = (Session, Value);
-
-/// A step `step` that `played` solved landed: keep where it left its copy, for a nearer step to
-/// start from, and its pose in the copy's list, when the dialog's copy is still the one it was
-/// played from (`origin`).
-fn keep_warm(copy: &mut Option<StudyCopy>, origin: &Arc<Document>, step: u32, played: &Played) {
-    let Some(c) = copy.as_mut().filter(|c| Arc::ptr_eq(&c.session.doc, origin)) else { return };
-    c.warm = solidcraft_engine::warm_start_after(&c.session, &c.study, f64::from(step), &played.0, &played.1);
-    c.poses.put(step, step_pose(&c.design, &played.0.doc));
+/// A step `step` landed as `played`: keep where a nearer step may start from, and its pose in the
+/// copy's list, when the dialog's copy is still the one it was played over (`origin`).
+fn keep_warm(copy: &mut Option<StudyCopy>, origin: &Arc<Session>, step: u32, played: Played) {
+    let Some(c) = copy.as_mut().filter(|c| Arc::ptr_eq(&c.session, origin)) else { return };
+    c.warm = played.1;
+    c.poses.put(step, played.0);
 }
 
-/// The study's pose at `step`, played on `sc` ([`study_start`]): the occurrence moves over `base`
-/// ([`over`]) from where `design` has them, and the poses the copy ends with for the parts of
-/// flexible occurrences of linked subassemblies. Such a part is no occurrence of its own, so no
-/// move can show it; its pose can. No poses when they are the design's own, as in every design
-/// without a flexible occurrence. Needs no window: it runs beside it ([`crate::motion_study_job`]).
-/// The copy and the reply come back too, for the next step to start from ([`keep_warm`]).
+/// The study's pose at `step`, played over `session` from `warm` ([`study_start`]): the occurrence
+/// moves over `base` ([`over`]), and the poses it ends with for the parts of flexible occurrences of
+/// linked subassemblies. Such a part is no occurrence of its own, so no move can show it; its pose
+/// can. No poses when they are the design's own, as in every design without a flexible occurrence.
+/// Needs no window: it runs beside it ([`crate::motion_study_job`]). What was played comes back
+/// too, for the next step to start from ([`keep_warm`]).
 pub(crate) fn play_pose(
-    mut sc: Session,
+    session: &Session,
     study: &Value,
     step: u32,
-    design: &Document,
+    warm: Option<&solidcraft_engine::WarmStart>,
     base: &BTreeMap<u64, Mat>,
 ) -> Result<(StudyPose, Played), String> {
-    let reply = sc.execute("motion.play", &json!({"study": study, "step": step})).map_err(|e| e.to_string())?;
-    let pose = over(base, &step_pose(design, &sc.doc));
-    Ok((pose, (sc, reply)))
+    let played = play_step(session, study, step, warm)?;
+    Ok((over(base, &played.0), played))
 }
 
 /// Show a step's pose: a frame of a drag when it has no poses of its own (no flexible
@@ -1700,7 +1678,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             crate::operations::ended(app, crate::motion_study_job::KEY, outcome);
             match answer {
                 Ok((pose, played)) => {
-                    keep_warm(&mut preview.copy, &job.origin, job.step, &played);
+                    keep_warm(&mut preview.copy, &job.origin, job.step, played);
                     show_pose(app, saved, preview, pose);
                     *error = None;
                 }
@@ -1740,8 +1718,8 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
                     *error = None;
                     *shown = Some(wanted);
                 }
-                Ok(Start::Play(sc, id, origin)) => {
-                    let job = crate::motion_study_job::Solve::start(*sc, id, now, total, key, origin, app.session.doc.clone(), base);
+                Ok(Start::Play(session, id, warm)) => {
+                    let job = crate::motion_study_job::Solve::start(session, id, warm, now, total, key, base);
                     preview.solving = Some(Arc::new(job));
                     host.request_frame_after(std::time::Duration::ZERO);
                 }
@@ -2113,7 +2091,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         for step in 0..=10 {
-            let (played, _) = play_step(&first.design, &first.session, &first.study, step, None).unwrap();
+            let (played, _) = play_step(&first.session, &first.study, step, None).unwrap();
             let listed = first.poses.get(step).unwrap();
             assert_eq!((&listed.0, &listed.1), (&played.0, &played.1), "step {step}");
         }

@@ -1,7 +1,7 @@
 //! A Motion Study step solving beside the window. Solving a step follows the study's driven joints
 //! from where the design has them, which on a mechanism with many closed loops (a radial engine's
 //! crank late in its turn) takes seconds; on the window's thread that froze the app for as long.
-//! The dialog makes the study on its copy (quick), hands the copy to a worker ([`Solve::start`]),
+//! The dialog makes the study on its copy (quick), has a worker solve over it ([`Solve::start`]),
 //! and keeps showing the last pose that landed until the worker answers; the answer is shown on
 //! the next frame. While it runs, the solve is a row of the operations panel (the step it solves
 //! of how many) whose X stops it: the loops stop at their next check, nothing is shown, and the
@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::progress::Progress;
-use solidcraft_engine::doc::{Document, Mat};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
@@ -40,9 +40,9 @@ pub struct Solve {
     /// The dialog's key for the study and the design it solves (see `motion_study_rows`): an
     /// answer for another is not shown.
     pub(crate) key: u64,
-    /// The design of the dialog's copy the step was played from: where the step leaves it is kept
-    /// for the next step only while that copy is the dialog's.
-    pub(crate) origin: Arc<Document>,
+    /// The dialog's copy the step is played over: where the step ends is kept for the next one
+    /// only while that copy is the dialog's.
+    pub(crate) origin: Arc<Session>,
     progress: Arc<Progress>,
     answer: Answer,
     started: web_time::Instant,
@@ -69,27 +69,27 @@ impl Drop for Unanswered {
 }
 
 impl Solve {
-    /// Solve `step` of the study `study` on `sc` (the dialog's copy with the study made on it),
-    /// showing the result over `base` from where `design` has the parts
-    /// ([`crate::dialogs_motion::play_pose`]). In the browser, which has no threads, the step is
-    /// solved here and its answer waits for the next frame like a worker's.
-    #[allow(clippy::too_many_arguments)]
+    /// Solve `step` of the study `study` over `origin` (the dialog's copy with the study made on
+    /// it) from `warm`, showing the result over `base` ([`crate::dialogs_motion::play_pose`]). In
+    /// the browser, which has no threads, the step is solved here and its answer waits for the
+    /// next frame like a worker's.
     pub(crate) fn start(
-        sc: Session,
+        origin: Arc<Session>,
         study: Value,
+        warm: Option<solidcraft_engine::WarmStart>,
         step: u32,
         total: u32,
         key: u64,
-        origin: Arc<Document>,
-        design: Arc<Document>,
         base: BTreeMap<u64, Mat>,
     ) -> Solve {
         let progress = Arc::new(Progress::default());
         let answer: Answer = Arc::default();
-        let job = Solve { step, total, key, origin, progress: progress.clone(), answer: answer.clone(), started: web_time::Instant::now() };
+        let job =
+            Solve { step, total, key, origin: origin.clone(), progress: progress.clone(), answer: answer.clone(), started: web_time::Instant::now() };
         let work = move || {
             let unanswered = Unanswered(answer);
-            let pose = solidcraft_engine::doc::progress::watch(progress, || crate::dialogs_motion::play_pose(sc, &study, step, &design, &base));
+            let pose =
+                solidcraft_engine::doc::progress::watch(progress, || crate::dialogs_motion::play_pose(&origin, &study, step, warm.as_ref(), &base));
             if let Ok(mut slot) = unanswered.0.lock() {
                 *slot = Some(pose);
             }

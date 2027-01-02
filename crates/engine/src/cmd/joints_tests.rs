@@ -2725,7 +2725,7 @@ fn a_study_step_after_another_starts_where_it_left_and_shows_the_same_pose() {
         let from = s.play_preview.as_ref().and_then(|p| p.warm.as_ref());
         // Started warm (on the copy the last step left, not on the design) when the last step is
         // nearer than the design, at 0°.
-        let start = crate::study_step_copy(&s, &study, f64::from(step), from);
+        let start = crate::cmd::motion_warm::study_step_copy(&s, &study, f64::from(step), from);
         let started_warm = !std::sync::Arc::ptr_eq(&start.doc, &s.doc);
         let nearer = from.is_some_and(|w| (f64::from(step) - w.step()).abs() < f64::from(step));
         assert_eq!(started_warm, nearer, "step {step} after {:?}", from.map(crate::WarmStart::step));
